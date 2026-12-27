@@ -246,3 +246,42 @@ fn names_what_it_cannot_read() {
     assert!(run.stderr.contains("found no public key in ssh/odd.pub"));
     assert!(run.stderr.contains("cannot read ssh/broken: No such file"));
 }
+
+#[test]
+fn a_certificate_of_a_server_is_no_certificate_of_a_key() {
+    let lab = Lab::new();
+    lab.key("ssh/key", &["-t", "ed25519"]);
+    lab.key("ca", &["-t", "ed25519"]);
+    lab.keygen(&["-q", "-h", "-s", "ca", "-I", "web1", "ssh/key.pub"]);
+    let run = lab.run(&["ssh"]);
+    assert!(!run.stdout.contains("certificate"));
+    assert!(
+        run.stderr
+            .contains("found no public key in ssh/key-cert.pub")
+    );
+}
+
+#[test]
+fn stops_at_too_many_files_and_too_large_ones() {
+    let lab = Lab::new();
+    for index in 0..=10_000 {
+        lab.write(&format!("ssh/{index}"), "");
+    }
+    let run = lab.run(&["ssh"]);
+    assert_eq!(run.code, Some(1));
+    assert_eq!(
+        run.stderr
+            .matches("stopped in ssh after 10000 files")
+            .count(),
+        1
+    );
+
+    let lab = Lab::new();
+    lab.write("web1.keys", vec![b'\n'; (16 << 20) + 1]);
+    let run = lab.run(&["ssh", "-a", "web1.keys"]);
+    assert_eq!(run.code, Some(1));
+    assert!(
+        run.stderr
+            .contains("cannot read web1.keys: it is larger than 16 MiB")
+    );
+}

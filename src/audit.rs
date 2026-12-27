@@ -711,3 +711,22 @@ fn missing(directory: &Directory) -> (Vec<Named>, Vec<Remark>) {
     }
     (missing, remarks)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_short_name_is_the_first_part_of_a_full_one() {
+        for (one, other, expected) in [
+            ("web1", "WEB1", true),
+            ("web1", "web1.example.com", true),
+            ("web1.example.com", "web1", true),
+            ("web1.example.com", "web1.example.org", false),
+            ("web1", "web10.example.com", false),
+            ("10", "10.0.0.1", false),
+        ] {
+            assert_eq!(same_host(one, other), expected, "{one} {other}");
+        }
+    }
+}

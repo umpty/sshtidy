@@ -35,7 +35,7 @@ To see what the keys open, fetch the `authorized_keys` file and the log of each 
 ```sh
 scp deploy@web1:.ssh/authorized_keys deploy@web1.keys
 ssh root@web1 journalctl -t sshd -t sshd-session -o short-iso > web1.log
-sshtidy ~/.ssh --authorized deploy@web1.keys --log web1.log
+sshtidy ~/.ssh --authorized deploy@web1.keys --log web1=web1.log
 ```
 
 With the files of two servers:

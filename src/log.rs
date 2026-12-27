@@ -623,6 +623,23 @@ mod tests {
     }
 
     #[test]
+    fn a_long_line_is_kept_up_to_its_limit() {
+        let mut source =
+            BufReader::with_capacity(1000, io::repeat(b'x').take(3 * LONGEST_LINE as u64));
+        let mut line = Vec::new();
+        assert!(next_line(&mut source, &mut line).unwrap());
+        assert_eq!(line.len(), LONGEST_LINE);
+    }
+
+    #[test]
+    fn too_many_servers_end_the_reading() {
+        let lines: Vec<_> = (0..=MOST)
+            .map(|n| format!("Dec 27 18:46:41 web{n} a: b"))
+            .collect();
+        assert!(read(lines.join("\n").as_bytes(), date(2026, 12, 28)).is_err());
+    }
+
+    #[test]
     fn unpacks_gzip_and_names_other_forms() {
         let mut packed = GzEncoder::new(Vec::new(), Compression::fast());
         packed

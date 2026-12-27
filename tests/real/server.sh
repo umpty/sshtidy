@@ -38,6 +38,7 @@ for use in used idle; do
   make_key $use-rsa -t rsa -b 2048
   make_key $use-ecdsa -t ecdsa -b 384 -m PEM
   make_key $use-dsa -t dsa -m PEM
+  make_key $use-mldsa -t mldsa44-ed25519
   make_key $use-certified -t ed25519
 done
 make_key ../authority -t ed25519

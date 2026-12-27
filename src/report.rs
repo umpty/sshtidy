@@ -31,7 +31,7 @@ pub fn text(out: &mut impl Write, report: &Report, columns: Columns) -> io::Resu
                 name_of_kind(key),
                 passphrase(key).to_owned(),
             ];
-            rows(&mut table, &start, key, columns);
+            rows(&mut table, &start, key, columns, !report.logs.is_empty());
         }
         tables.push(table);
     }
@@ -42,7 +42,7 @@ pub fn text(out: &mut impl Write, report: &Report, columns: Columns) -> io::Resu
                 key.fingerprint.clone().unwrap_or_default(),
                 name_of_kind(key),
             ];
-            rows(&mut table, &start, key, columns);
+            rows(&mut table, &start, key, columns, !report.logs.is_empty());
         }
         tables.push(table);
     }
@@ -80,10 +80,16 @@ fn passphrase(key: &Key) -> &'static str {
 
 /// One row for each account, with the key in the first, and what else there is
 /// to say below.
-fn rows<const N: usize>(table: &mut Table, start: &[String; N], key: &Key, columns: Columns) {
+fn rows<const N: usize>(
+    table: &mut Table,
+    start: &[String; N],
+    key: &Key,
+    columns: Columns,
+    has_logs: bool,
+) {
     let mut start = start.to_vec();
     if columns == Columns::KeysAndAccounts {
-        let nothing = [no_proof(key), "nothing seen".to_owned()];
+        let nothing = [no_proof(key, has_logs), "nothing seen".to_owned()];
         let accounts = key
             .accounts
             .iter()
@@ -162,11 +168,13 @@ fn account(access: &Access) -> String {
     }
 }
 
-fn no_proof(key: &Key) -> String {
-    if key.fingerprint.is_none() {
-        return "unknown".to_owned();
+/// The logs of several servers can have no day in common.
+fn no_proof(key: &Key, has_logs: bool) -> String {
+    match key.no_proof {
+        _ if key.fingerprint.is_none() => "unknown".to_owned(),
+        None if has_logs => "no proof".to_owned(),
+        days => without(days),
     }
-    without(key.no_proof)
 }
 
 fn without(days: Option<Days>) -> String {
@@ -282,5 +290,20 @@ impl Table {
             writeln!(out, "{}", clean(text.trim_end()))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_that_deceives_leaves_a_table() {
+        let mut table = Table::new(&["KEY"]);
+        table.row(["a\u{1b}[0m".to_owned()]);
+        table.detail("b\nc".to_owned());
+        let mut out = Vec::new();
+        table.write(&mut out).unwrap();
+        assert_eq!(out, b"KEY\na\\u{1b}[0m\n  b\\u{a}c\n");
     }
 }
