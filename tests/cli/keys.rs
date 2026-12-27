@@ -270,8 +270,8 @@ fn a_certificate_of_a_server_is_no_certificate_of_a_key() {
 #[test]
 fn stops_at_too_many_files_and_too_large_ones() {
     let lab = Lab::new();
-    for index in 0..=10_000 {
-        lab.write(&format!("ssh/{index}"), "");
+    for index in 0..10_050 {
+        lab.write(&format!("ssh/{index}.pub"), "");
     }
     let run = lab.run(&["ssh"]);
     assert_eq!(run.code, Some(1));
@@ -281,6 +281,8 @@ fn stops_at_too_many_files_and_too_large_ones() {
             .count(),
         1
     );
+    let read = run.stderr.matches("found no public key").count();
+    assert_eq!(read, 10_000);
 
     let lab = Lab::new();
     lab.write("root@web1.keys", vec![b'\n'; (16 << 20) + 1]);

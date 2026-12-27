@@ -1,49 +1,24 @@
 //! Reads `authorized_keys`, the list of keys that open an account.
 
+use crate::options::{self, Options};
 use crate::public::{Certificate, Parsed, PublicKey, parse_line};
-
-/// The options that say how far a key gets. Their values can hold a secret, so
-/// only the names are kept.
-const LIMITS: [&str; 8] = [
-    "command",
-    "from",
-    "permitlisten",
-    "permitopen",
-    "restrict",
-    "no-pty",
-    "no-port-forwarding",
-    "verify-required",
-];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub line: u64,
     pub key: PublicKey,
     pub comment: String,
-    pub limits: Vec<&'static str>,
-    /// The value of `expiry-time`, when it is a time.
-    pub until: Option<String>,
-    /// Set when the key does not open the account itself but signs the keys that
-    /// do.
-    pub authority: Option<Authority>,
+    pub options: Options,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Authority {
-    /// The names of which a certificate has to hold one. Without them it is the
-    /// name of the user.
-    pub principals: Option<Vec<String>>,
-}
-
-impl Authority {
-    /// Whether a certificate opens the account of `user`.
+impl Entry {
+    /// Whether a line for certificates takes this one for the account of `user`.
     pub fn accepts(&self, certificate: &Certificate, user: &str) -> bool {
         let is_named = |name: &str| certificate.principals.iter().any(|known| known == name);
-        match &self.principals {
-            // Servers before OpenSSH 10.3 take a certificate without names.
-            _ if certificate.principals.is_empty() => true,
+        match &self.options.principals {
             Some(names) => names.iter().any(|name| is_named(name)),
-            None => is_named(user),
+            // Servers before OpenSSH 10.3 take a certificate without names.
+            None => certificate.principals.is_empty() || is_named(user),
         }
     }
 }
@@ -51,8 +26,10 @@ impl Authority {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Authorized {
     pub entries: Vec<Entry>,
-    /// The lines that sshd passes over as well.
-    pub wrong: Vec<u64>,
+    /// Lines without anything like a key, which sshd passes over.
+    pub empty: Vec<u64>,
+    /// Lines with something like a key that is not understood.
+    pub strange: Vec<u64>,
 }
 
 pub fn parse(content: &[u8]) -> Authorized {
@@ -64,18 +41,24 @@ pub fn parse(content: &[u8]) -> Authorized {
         }
         match entry(line, number) {
             Some(entry) => authorized.entries.push(entry),
-            None => authorized.wrong.push(number),
+            None if is_like_a_key(line) => authorized.strange.push(number),
+            None => authorized.empty.push(number),
         }
     }
     authorized
 }
 
+/// Every key starts with the length of its name, which is `AAAA` in base64.
+fn is_like_a_key(line: &[u8]) -> bool {
+    line.windows(4).any(|part| part == b"AAAA")
+}
+
 fn entry(line: &[u8], number: u64) -> Option<Entry> {
     let (parsed, options) = if let Some(parsed) = parse_line(line) {
-        (parsed, Vec::new())
+        (parsed, Options::default())
     } else {
-        let (options, rest) = options(line)?;
-        (parse_line(rest)?, options)
+        let (options, rest) = options::split(line)?;
+        (parse_line(rest)?, options::parse(options))
     };
     let (
         Parsed {
@@ -87,79 +70,12 @@ fn entry(line: &[u8], number: u64) -> Option<Entry> {
     else {
         return None;
     };
-    let mut entry = Entry {
+    Some(Entry {
         line: number,
         key,
         comment,
-        limits: Vec::new(),
-        until: None,
-        authority: None,
-    };
-    let mut principals = None;
-    for (name, value) in options {
-        if let Some(limit) = LIMITS.iter().find(|limit| **limit == name)
-            && !entry.limits.contains(limit)
-        {
-            entry.limits.push(limit);
-        }
-        match name.as_str() {
-            "cert-authority" => entry.authority = Some(Authority::default()),
-            "principals" => principals = value,
-            "expiry-time" => entry.until = value.as_deref().and_then(expiry),
-            _ => {}
-        }
-    }
-    if let Some(authority) = &mut entry.authority {
-        authority.principals =
-            principals.map(|names| names.split(',').map(str::to_owned).collect());
-    }
-    Some(entry)
-}
-
-/// `20261231` or `202612312359`, as a day.
-fn expiry(value: &str) -> Option<String> {
-    let is_time = value.len() >= 8
-        && value
-            .trim_end_matches('Z')
-            .bytes()
-            .all(|b| b.is_ascii_digit());
-    is_time.then(|| format!("{}-{}-{}", &value[..4], &value[4..6], &value[6..8]))
-}
-
-type Options = Vec<(String, Option<String>)>;
-
-/// Splits the options from the key. Quotes hold spaces and commas, and `\"` is a
-/// quote inside of them.
-fn options(line: &[u8]) -> Option<(Options, &[u8])> {
-    let mut options = Vec::new();
-    let (mut name, mut value, mut has_value) = (Vec::new(), Vec::new(), false);
-    let mut is_quoted = false;
-    let mut at = 0;
-    loop {
-        let byte = *line.get(at)?;
-        match byte {
-            b'\\' if line.get(at + 1) == Some(&b'"') => {
-                value.push(b'"');
-                at += 1;
-            }
-            b'"' => is_quoted = !is_quoted,
-            b' ' | b'\t' | b',' if !is_quoted => {
-                let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-                options.push((
-                    text(&name).to_ascii_lowercase(),
-                    has_value.then(|| text(&value)),
-                ));
-                (name, value, has_value) = (Vec::new(), Vec::new(), false);
-                if byte != b',' {
-                    return Some((options, line[at..].trim_ascii_start()));
-                }
-            }
-            b'=' if !has_value => has_value = true,
-            _ if has_value => value.push(byte),
-            _ => name.push(byte),
-        }
-        at += 1;
-    }
+        options,
+    })
 }
 
 #[cfg(test)]
@@ -172,7 +88,7 @@ mod tests {
     fn one(line: &str) -> Entry {
         let mut authorized = parse(line.as_bytes());
         assert_eq!(
-            (authorized.entries.len(), &authorized.wrong[..]),
+            (authorized.entries.len(), &authorized.strange[..]),
             (1, &[][..]),
             "{line}"
         );
@@ -183,43 +99,43 @@ mod tests {
     fn options_hold_quotes_commas_and_spaces() {
         let key = ed25519(1);
         let entry = one(&format!(
-            "command=\"say \\\"a, b\\\" ssh-ed25519 AAAA\",no-pty,From=\"*.example.com,!x\",expiry-time=\"202612312359Z\" {key} me@home"
+            "command=\"say \\\"a, b\\\" ssh-ed25519 AAAA\",no-pty,From=\"*.example.com,!x\" {key} me@home"
         ));
-        assert_eq!(entry.limits, ["command", "no-pty", "from"]);
-        assert_eq!(entry.until.as_deref(), Some("2026-12-31"));
+        assert_eq!(entry.options.limits, ["command", "from"]);
+        assert_eq!(entry.options.refused, None);
         assert_eq!(entry.comment, "me@home");
-        assert_eq!(entry.authority, None);
     }
 
     #[test]
     fn an_authority_accepts_by_name() {
-        let entry = one(&format!(
+        let named = one(&format!(
             "cert-authority,principals=\"ops,dev\" {}",
             ed25519(1)
         ));
         let certificate = |names: &[&str]| Certificate {
-            id: String::new(),
             principals: names.iter().map(ToString::to_string).collect(),
-            until: None,
-            authority: entry.key.fingerprint,
+            ..Certificate::by(named.key.fingerprint)
         };
-        let authority = entry.authority.unwrap();
-        assert!(authority.accepts(&certificate(&["dev"]), "root"));
-        assert!(!authority.accepts(&certificate(&["root"]), "root"));
-        assert!(authority.accepts(&certificate(&[]), "root"));
-        let any = Authority::default();
+        assert!(named.accepts(&certificate(&["dev"]), "root"));
+        assert!(!named.accepts(&certificate(&["root"]), "root"));
+        assert!(!named.accepts(&certificate(&[]), "root"));
+        let any = one(&format!("cert-authority {}", ed25519(1)));
         assert!(any.accepts(&certificate(&["root"]), "root"));
+        assert!(any.accepts(&certificate(&[]), "root"));
         assert!(!any.accepts(&certificate(&["dev"]), "root"));
     }
 
     #[test]
     fn names_the_lines_that_are_no_key() {
         let key = ed25519(1);
-        let content =
-            format!("# {key}\n\n{key}\r\nssh-ed25519 AAAA\nno-pty\ncommand=\"open {key}\n");
+        let content = format!(
+            "# {key}\n\n{key}\r\nssh-ed25519 AAAA\nno-pty\ncommand=\"open {key}\nssh-rsa {}\n",
+            &key[12..]
+        );
         let authorized = parse(content.as_bytes());
         assert_eq!(authorized.entries.len(), 1);
-        assert_eq!(authorized.wrong, [4, 5, 6]);
+        assert_eq!(authorized.empty, [5]);
+        assert_eq!(authorized.strange, [4, 6, 7]);
     }
 
     proptest! {

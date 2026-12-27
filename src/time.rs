@@ -160,15 +160,15 @@ pub fn utc_day(time: Timestamp) -> Date {
     Offset::UTC.to_datetime(time).date()
 }
 
-/// Days without a line in between, from `least` days on.
-pub fn gaps<'a>(days: impl Iterator<Item = &'a Date>, least: i32) -> Vec<(Date, Date)> {
+/// Days without a line in between.
+pub fn gaps<'a>(days: impl Iterator<Item = &'a Date>) -> Vec<(Date, Date)> {
     let mut gaps = Vec::new();
     let mut before: Option<Date> = None;
     let one: Span = 1.day();
     for day in days {
         if let Some(before) = before {
             let missing = (*day - before).get_days() - 1;
-            if missing >= least {
+            if missing > 0 {
                 gaps.push((before.saturating_add(one), day.saturating_sub(one)));
             }
         }
@@ -245,9 +245,9 @@ mod tests {
 
     #[test]
     fn finds_the_days_that_are_missing() {
-        let days = [date(2026, 1, 1), date(2026, 1, 9), date(2026, 1, 16)];
-        let expected = vec![(date(2026, 1, 2), date(2026, 1, 8))];
-        assert_eq!(gaps(days.iter(), 7), expected);
+        let days = [date(2026, 1, 1), date(2026, 1, 2), date(2026, 1, 4)];
+        let expected = vec![(date(2026, 1, 3), date(2026, 1, 3))];
+        assert_eq!(gaps(days.iter()), expected);
     }
 
     #[test]

@@ -29,7 +29,8 @@ Run on 2026-12-28 in a container with Debian 13, on made-up keys, a real sshd 10
 ## What makes this one worth using
 
 1. It starts from the keys that you have and says for each account that a key opens when it was last used, with the line of the log that proves it.
-2. It never calls a key unused. Without a login it names the days that the log covers, the logins that name no key, and the servers of which there is no log.
+2. It never calls a key unused. Without a login it names the days that the log covers, the logins that name no key, and the servers of which there is no log. It says "no proof" only when everything in the logs that could show a login was understood.
+3. It reads the options of a line as sshd does, and shows which lines and certificates sshd refuses.
 
 ## Stack
 
@@ -61,7 +62,7 @@ One command installs and updates it on Linux and macOS, with the umpty installer
 | Budget | Target | Measured by |
 |---|---|---|
 | Start, 99th percentile of 200 runs of `--version` | under 50 ms | `benches/budgets.rs` |
-| A log of 1 GB | under 5 s | `benches/budgets.rs` |
+| A log of 1 GB, in which the lines of two servers take turns | under 5 s | `benches/budgets.rs` |
 | Resident memory for that log | under 50 MB | `benches/budgets.rs` |
 
 ## Entry points
@@ -73,7 +74,7 @@ One command installs and updates it on Linux and macOS, with the umpty installer
 | Private keys | Lengths are checked before use. The private part is stepped over and is in no message. A `.pub` file is believed only when the key itself hides which one it is, and the output says so |
 | The config | Read, never run and never handed to ssh. Includes and keys outside of the directory are named and not opened. `~/.ssh` means the directory that was given, so a copy is read as a copy |
 | `authorized_keys` | At most 16 MiB. The values of options are not shown, because a command can hold a secret |
-| Logs | Read as a stream, 64 KiB of each line and at most 100,000 servers and users. A login counts only when sshd stands where the name of the program belongs, so a user name made by a stranger is no login |
+| Logs | Read as a stream, 64 KiB of each line and at most 100,000 servers and users. A login counts only when sshd stands where the name of the program belongs, so a user name made by a stranger is no login. With `HOST=` a log of several servers keeps their own names |
 | Names in all of these | Control characters, and those that change the direction of text or cannot be seen, are written out in text and in JSON |
 
 Out of scope: somebody who may write to the log of a server can make up a login, and a server can take keys from another source than the file that was given.
@@ -82,7 +83,9 @@ Out of scope: somebody who may write to the log of a server can make up a login,
 
 - **Only the fingerprint joins.** Comments and file names are the same for different keys all the time.
 - **The exit code follows what is certain.** A key without a passphrase, or RSA under 3072 bits, is shown and does not fail a check.
-- **What was asked for and could not be read or compared fails the run.** That includes a login in a form that is not understood, and years that had to be guessed in a log whose days jump.
+- **What was asked for and could not be read or compared fails the run.** That includes a login in a form that is not understood or by a program with another name than that of sshd, a line of `authorized_keys` with something like a key in it, an option that is not known, a name of a server that fits several, and years that had to be guessed in a log whose days jump.
+- **Every day without a line is told.** A quiet server has many, and a day of which the log was lost looks the same.
+- **The clock decides what has expired.** A time without a zone in `authorized_keys` counts as expired once it is past in every zone.
 - **A certificate for no name counts as one that opens.** Servers before OpenSSH 10.3 accept it, and a key that is wrongly shown as useful costs less than the reverse.
 
 ## Deviations
@@ -92,7 +95,7 @@ Out of scope: somebody who may write to the log of a server can make up a login,
 ## Done
 
 - Kind, size, fingerprint and passphrase agree with `ssh-keygen` for every kind and format it makes, on Linux and macOS.
-- With real servers of several systems, every login is found and no other key gets one.
+- With real servers of several systems, every login is found and no other key gets one, and sshd lets in exactly the keys that are shown as such, over 23 lines and certificates that are right, wrong and expired.
 - A log that starts yesterday, a second factor and a missing log each show that they prove nothing.
 - No output holds a part of a private key, also for files that are cut off or damaged.
 - Every option, exit code and message was tried by hand.

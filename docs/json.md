@@ -37,14 +37,18 @@
 | `listed` | Whether the `authorized_keys` file of the account has the key. `null` when that file was not given, or when a certificate opened the account |
 | `file` | The `authorized_keys` file. In `config` the config |
 | `line` | The line in that file. In `last_used` the line in the log |
-| `limits` | The options that limit what the key can do, without their values |
+| `limits` | The options of the line and of the certificate that limit what the key can do, without their values |
+| `allows` | What `restrict` took and another option gave back, and `no-touch-required` for a key in hardware |
+| `refused` | Why sshd refuses the key although the file has it, such as `expired on 2020-01-01`. `null` when it does not |
 | `by_certificate` | Whether a certificate of the key opens the account |
 | `is_authority` | Whether the key opens nothing itself, and signs the certificates that do |
 | `last_used` | The last login with the key |
-| `no_proof` | The days in which the logs show no login with the key: `first` and `last`. `null` without a log |
-| `other_logins` | Logins to the account that name no key: `count` and `last`. In an entry of `logs` only the number |
+| `no_proof` | The days in which the logs show no login with the key: `first`, `last`, `logged_days` and `certain`. `null` with a login, and without a log |
+| `other_logins` | Logins to the account that name no key, before or after the last one with the key: `count` and `last`. In an entry of `logs` only the number |
 
-`no_proof` is also a field of a key without accounts, with the days that all logs share.
+An account has an entry for each line of its file that has the key, when the lines differ. sshd tries the next one when one refuses. For a key with `is_authority`, `last_used` is the last login with a certificate that it signed.
+
+`no_proof` is also a field of a key without accounts, with the days that all logs share. It is `null` when there are none.
 
 ## Smaller parts
 
@@ -57,7 +61,9 @@
 | `first` | The first day |
 | `last` | The last day |
 | `count` | How many |
-| `silent` | Stretches of a week or more without any line: `first` and `last` |
+| `logged_days` | How many of the days from the first to the last have a line |
+| `silent` | The days without any line: `first` and `last` of each stretch |
+| `certain` | Whether everything that could show a login was read and understood |
 | `year_guessed` | Whether the log has no years, so that they were guessed from the date of the file |
 | `id` | The name in the certificate |
 | `principals` | The accounts or roles that the certificate is for |
@@ -65,6 +71,6 @@
 | `authority` | The fingerprint of the key that signed the certificate |
 | `hosts` | The hosts in the config, as written there |
 | `key` | The path of the key in the config, as written there |
-| `code` | A fixed name for the finding: `dsa`, `short-rsa` and `open-permissions` are weak, `medium-rsa`, `same-key`, `told-by-pub`, `other-pub` and `putty` are good to know |
+| `code` | A fixed name for the finding: `dsa`, `short-rsa`, `open-permissions` and `open-list` are weak, `medium-rsa`, `same-key`, `told-by-pub`, `other-pub` and `putty` are good to know |
 | `weak` | Whether the finding makes `--check` fail |
 | `text` | The finding in words |

@@ -1,6 +1,6 @@
 //! Finds the logins of sshd in a log, and which days the log covers.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, BufRead, BufReader, Read};
 
 use flate2::bufread::MultiGzDecoder;
@@ -26,6 +26,7 @@ pub struct Login {
     pub title: String,
     /// The authority, when a certificate was used.
     pub authority: Option<Fingerprint>,
+    pub authority_title: String,
 }
 
 /// The last time that something happened, and how often it did.
@@ -80,7 +81,28 @@ enum Moment {
     },
 }
 
+/// A day as it is written: the stretch and turn of a log without years, or the
+/// year.
+type Day = (Option<usize>, i16, i8, i8);
+
 impl Moment {
+    fn day(self) -> Day {
+        match self {
+            Self::Full(stamp) => {
+                let day = stamp.local.date();
+                (None, day.year(), day.month(), day.day())
+            }
+            Self::Partial {
+                stretch,
+                turns,
+                written,
+            } => {
+                let (month, day, _) = written.in_year();
+                (Some(stretch), turns, month, day)
+            }
+        }
+    }
+
     /// Whether it is surely earlier than another one of the same file.
     fn is_before(self, other: Self) -> bool {
         match (self, other) {
@@ -118,7 +140,9 @@ type Identity = (String, Fingerprint, Option<Fingerprint>);
 #[derive(Default)]
 struct Raw {
     name: Vec<u8>,
-    days: Vec<Moment>,
+    /// The first moment of each day, by the way in which it is written.
+    days: BTreeMap<Day, Moment>,
+    day: Option<Day>,
     has_sshd: bool,
     logins: HashMap<Identity, (u64, Moment, u64, Login)>,
     others: HashMap<String, (u64, Moment)>,
@@ -129,7 +153,6 @@ struct Scan {
     servers: Vec<Raw>,
     places: HashMap<Vec<u8>, usize>,
     current: usize,
-    day: Vec<u8>,
     stretches: Vec<Stretch>,
     log: Log,
     entries: usize,
@@ -225,27 +248,32 @@ impl Scan {
         if is_other {
             self.enter(server);
         }
+        let raw = &mut self.servers[self.current];
+        let day = moment.day();
         // Most lines are of the same day as the one before.
-        let day = &line[..if line[0].is_ascii_digit() { 10 } else { 6 }];
-        if is_other || self.day != day {
-            self.day.clear();
-            self.day.extend(day);
-            self.servers[self.current].days.push(moment);
+        if raw.day != Some(day) {
+            raw.day = Some(day);
+            raw.days.entry(day).or_insert(moment);
         }
         if let Some(message) = of_sshd(message) {
-            self.servers[self.current].has_sshd = true;
+            raw.has_sshd = true;
             self.message(message, moment, number);
+        } else if is_login_of_another(message) {
+            count(&mut self.log.strange, number);
         }
     }
 
     fn enter(&mut self, server: &[u8]) {
-        self.current = *self.places.entry(server.to_vec()).or_insert_with(|| {
-            self.entries += 1;
-            self.servers.push(Raw {
-                name: server.to_vec(),
-                ..Raw::default()
-            });
-            self.servers.len() - 1
+        if let Some(place) = self.places.get(server) {
+            self.current = *place;
+            return;
+        }
+        self.current = self.servers.len();
+        self.places.insert(server.to_vec(), self.current);
+        self.entries += 1;
+        self.servers.push(Raw {
+            name: server.to_vec(),
+            ..Raw::default()
         });
     }
 
@@ -263,17 +291,16 @@ impl Scan {
             }
             Written::WithoutYear { month, day, .. } => (month, day),
         };
-        if self
-            .stretches
-            .last()
-            .is_none_or(|last| last.until.is_some())
-        {
-            self.stretches.push(Stretch {
+        match self.stretches.last_mut() {
+            Some(last) if last.until.is_none() => {}
+            // Servers with and without years in one log take turns.
+            Some(last) if (last.month, last.day) == (month, day) => last.until = None,
+            _ => self.stretches.push(Stretch {
                 turns: 0,
                 month,
                 day,
                 until: None,
-            });
+            }),
         }
         let stretch = self.stretches.len() - 1;
         let open = &mut self.stretches[stretch];
@@ -293,6 +320,12 @@ impl Scan {
     }
 
     fn message(&mut self, message: &[u8], moment: Moment, number: u64) {
+        // Some systems write the same message once and add how often it came.
+        let repeated = message.strip_prefix(b"message repeated ").and_then(|rest| {
+            let start = rest.windows(3).position(|part| part == b"[ A")?;
+            rest[start + 2..].strip_suffix(b"]")
+        });
+        let message = repeated.unwrap_or(message);
         let accepted = message.strip_prefix(b"Accepted ");
         let partial = message.strip_prefix(b"Partial ");
         let Some((method, rest)) = accepted.or(partial).and_then(word) else {
@@ -358,7 +391,7 @@ impl Scan {
             name: String::from_utf8_lossy(&raw.name).into_owned(),
             days: raw
                 .days
-                .iter()
+                .values()
                 .map(|day| resolve(*day).local.date())
                 .collect(),
             has_sshd: raw.has_sshd,
@@ -405,7 +438,7 @@ fn word(text: &[u8]) -> Option<(&[u8], &[u8])> {
 fn of_sshd(line: &[u8]) -> Option<&[u8]> {
     let (mut program, mut message) = word(line)?;
     // BusyBox writes the facility and the level before the program.
-    if program.starts_with(b"auth") && !program.ends_with(b":") {
+    if !program.ends_with(b":") && program.contains(&b'.') {
         (program, message) = word(message)?;
     }
     let program = program.strip_suffix(b":")?;
@@ -416,6 +449,7 @@ fn of_sshd(line: &[u8]) -> Option<&[u8]> {
         }
         None => program,
     };
+    let name = name.rsplit(|byte| *byte == b'/').next()?;
     if !matches!(name, b"sshd" | b"sshd-session" | b"sshd-auth") {
         return None;
     }
@@ -427,6 +461,26 @@ fn of_sshd(line: &[u8]) -> Option<&[u8]> {
         }
         None => Some(message),
     }
+}
+
+/// Whether a login stands where the message of a program that is not known here
+/// starts. It is not believed, and not passed over either.
+fn is_login_of_another(line: &[u8]) -> bool {
+    let behind = word(line).map(|(_, rest)| rest);
+    let has_level = line
+        .iter()
+        .take_while(|byte| !b" :".contains(byte))
+        .any(|byte| *byte == b'.');
+    let further = behind
+        .filter(|_| has_level)
+        .and_then(word)
+        .map(|(_, rest)| rest);
+    let starts = [Some(line), behind, further];
+    let marks = [&b"Accepted publickey for "[..], b"Partial publickey for "];
+    let starts = starts.into_iter().flatten();
+    starts
+        .into_iter()
+        .any(|start| marks.iter().any(|mark| start.starts_with(mark)))
 }
 
 enum Meaning {
@@ -456,16 +510,20 @@ fn login(text: &[u8]) -> Meaning {
         return Meaning::Nameless;
     };
     let title = kind.strip_suffix("-CERT");
-    let authority = title.and_then(|_| match rest {
-        [.., "CA", _, authority] => Fingerprint::parse(authority.as_bytes()),
+    let signed = title.and_then(|_| match rest {
+        [.., "CA", kind, authority] => Some((Fingerprint::parse(authority.as_bytes())?, *kind)),
         _ => None,
     });
+    if title.is_some() && signed.is_none() {
+        return Meaning::Strange;
+    }
     Meaning::Login(Login {
         user: (*user).to_owned(),
         from: (*from).to_owned(),
         key,
         title: title.unwrap_or(kind).to_ascii_lowercase(),
-        authority,
+        authority: signed.map(|(authority, _)| authority),
+        authority_title: signed.map_or_else(String::new, |(_, kind)| kind.to_ascii_lowercase()),
     })
 }
 
@@ -504,6 +562,12 @@ mod tests {
         for line in [
             format!("Dec 27 18:46:41 web1 {message}"),
             format!("Dec 27 18:46:41 web1 auth.info {message}"),
+            format!("Dec 27 18:46:41 web1 local0.info {message}"),
+            format!("Dec 27 18:46:41 web1 /usr/sbin/{message}"),
+            format!(
+                "Dec 27 18:46:41 web1 {}]",
+                message.replace("]: ", "]: message repeated 2 times: [ ")
+            ),
             format!("2026-12-27T18:46:41 web1 {message}"),
             format!(
                 "Dec 27 18:46:41 web1 {}",
@@ -551,12 +615,25 @@ mod tests {
     }
 
     #[test]
+    fn the_last_login_is_the_last_in_every_zone() {
+        let line = |time: &str| format!("{time} web1 {}", accepted(&format!("ssh2: RSA {KEY}")));
+        let log = log(&[
+            line("2026-12-20T05:00:00Z"),
+            line("2026-12-20T09:00:00+09:00"),
+        ]);
+        assert_eq!(times(&log), ["2026-12-20T05:00:00Z"]);
+    }
+
+    #[test]
     fn text_from_a_stranger_is_no_login() {
         let fake = accepted(&format!("ssh2: ED25519 {KEY}"));
         let log = log(&[
             format!("Dec 27 18:46:41 web1 sshd[1]: Invalid user {fake} from 192.0.2.9 port 1"),
             format!("Dec 27 18:46:41 web1 sudo: x {fake}"),
-            format!("Dec 27 18:46:41 web1 cron[2]: {fake}"),
+            format!(
+                "Dec 27 18:46:41 web1 sudo: {}",
+                fake.replace("sshd[1]:", "x")
+            ),
             format!(
                 "Dec 27 18:46:41 web1 {}",
                 fake.replace("Accepted", "Failed")
@@ -568,6 +645,44 @@ mod tests {
         ]);
         assert_eq!(times(&log), [""; 0]);
         assert_eq!((log.strange, log.nameless), (None, None));
+    }
+
+    #[test]
+    fn a_login_of_another_program_is_counted_and_not_believed() {
+        let line = accepted(&format!("ssh2: ED25519 {KEY}"));
+        for program in [
+            "cron[2]:",
+            "sshd2[2]:",
+            "sshd[2]",
+            "local0.info mysshd[2]:",
+            "",
+        ] {
+            let line = line.replace("sshd[1]:", program);
+            let log = log(&[format!("Dec 27 18:46:41 web1 {line}")]);
+            assert_eq!(times(&log), [""; 0]);
+            assert_eq!(log.strange, Some((1, 1)), "{program}");
+        }
+    }
+
+    #[test]
+    fn a_certificate_without_its_authority_is_not_understood() {
+        let line = accepted(&format!(
+            "ssh2: ED25519-CERT {KEY} ID me (serial 0) CA RSA MD5:00"
+        ));
+        let log = log(&[format!("Dec 27 18:46:41 web1 {line}")]);
+        assert_eq!((times(&log).len(), log.strange), (0, Some((1, 1))));
+    }
+
+    #[test]
+    fn servers_that_take_turns_do_not_fill_the_memory() {
+        let mut scan = Scan::default();
+        for number in 0..3000 {
+            scan.line(b"Dec 27 18:46:41 web1 cron: hello", number);
+            scan.line(b"Dec 27 18:46:41 web2 cron: hello", number);
+            scan.line(b"2026-12-27T18:46:41Z web3 cron: hello", number);
+        }
+        let days: usize = scan.servers.iter().map(|raw| raw.days.len()).sum();
+        assert_eq!((days, scan.stretches.len()), (3, 1));
     }
 
     #[test]

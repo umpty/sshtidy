@@ -6,6 +6,7 @@ use crate::public::{Parsed, base64, parse_blob};
 use crate::wire::Reader;
 
 const MAGIC: &[u8] = b"openssh-key-v1\0";
+const MAGIC_IN_BASE64: &[u8] = b"b3BlbnNzaC1rZXktdjEA";
 const PUTTY: &[u8] = b"PuTTY-User-Key-File-";
 const SSH1: &[u8] = b"SSH PRIVATE KEY FILE FORMAT 1.1";
 
@@ -33,6 +34,7 @@ pub enum Unreadable {
     Damaged,
     Unknown,
     Ssh1,
+    Headless,
 }
 
 impl Unreadable {
@@ -41,27 +43,38 @@ impl Unreadable {
             Self::CutOff => "the private key is cut off",
             Self::Damaged => "the private key is damaged",
             Self::Unknown => "the private key is of a kind that SSH does not use",
+            Self::Headless => "the private key misses its first line",
             Self::Ssh1 => "the private key is for version 1 of SSH, which is gone",
         }
     }
 }
 
 /// Reads a private key, or gives `None` for a file that is none.
-pub fn parse(file: &[u8]) -> Option<Result<Private, Unreadable>> {
+pub fn parse<'a>(file: &'a [u8]) -> Option<Result<Private, Unreadable>> {
     if file.starts_with(PUTTY) {
         return Some(putty(file));
     }
     if file.starts_with(SSH1) {
         return Some(Err(Unreadable::Ssh1));
     }
-    let mut lines = file
-        .split(|byte| *byte == b'\n')
-        .map(<[u8]>::trim_ascii_end);
-    let label = lines.by_ref().find_map(|line| {
-        let label = line.strip_prefix(b"-----BEGIN ")?.strip_suffix(b"-----")?;
+    let lines = || {
+        let lines = file.split(|byte| *byte == b'\n');
+        lines.map(<[u8]>::trim_ascii_end)
+    };
+    let label = |line: &'a [u8], mark: &[u8]| {
+        let label = line.strip_prefix(mark)?.strip_suffix(b"-----")?;
         label.ends_with(b"PRIVATE KEY").then_some(label)
-    })?;
-    Some(armored(label, lines))
+    };
+    let mut rest = lines();
+    if let Some(label) = rest.by_ref().find_map(|line| label(line, b"-----BEGIN ")) {
+        return Some(armored(label, rest));
+    }
+    let is_headless = |line: &'a [u8]| {
+        line.trim_ascii_start().starts_with(MAGIC_IN_BASE64) || label(line, b"-----END ").is_some()
+    };
+    lines()
+        .any(is_headless)
+        .then_some(Err(Unreadable::Headless))
 }
 
 fn armored<'a>(label: &[u8], lines: impl Iterator<Item = &'a [u8]>) -> Result<Private, Unreadable> {
@@ -213,6 +226,9 @@ mod tests {
             (armor("RSA", b"other"), Unreadable::Damaged),
             (armor("ANY", b"other"), Unreadable::Unknown),
             ([SSH1, b"\n"].concat(), Unreadable::Ssh1),
+            (whole[36..].to_vec(), Unreadable::Headless),
+            (whole[36..end].to_vec(), Unreadable::Headless),
+            (armor("RSA", b"other")[32..].to_vec(), Unreadable::Headless),
             ([PUTTY, b"3: ssh-rsa\n"].concat(), Unreadable::Damaged),
         ] {
             assert_eq!(parse(&file), Some(Err(expected)));

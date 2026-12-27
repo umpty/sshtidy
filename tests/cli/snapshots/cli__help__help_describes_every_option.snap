@@ -38,10 +38,12 @@ read only when it is named here. A name before a file says whose it is. For
 or .txt. For --log it is HOST, by default the one in each line.
 Write ./a=b for a file with = in its name.
 
-LAST USED names the line of the log with the last login. "no proof" names the
-days of the log in which no login with the key was found. That does not make the
-key unused: a server that asks for a second factor often logs only that. "no
-log" means that no log of the server was given.
+LAST USED names the line of the log with the last login. A login with a
+certificate is also one of the key that signed it. "no proof" names the days of
+the log, and how many of them have a line, in which no login with the key was
+found. That does not make the key unused: a server that asks for a second factor
+often logs only that. "unclear" is the same with something in the log that could
+not be read. "no log" means that no log of the server was given.
 
 A key is weak when it is DSA, RSA under 2048 bits, or a private key that other
 users can reach.

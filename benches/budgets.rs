@@ -100,10 +100,10 @@ fn resident_mb(arguments: &[PathBuf]) -> io::Result<Option<u64>> {
     }))
 }
 
-/// Attempts of strangers, as they fill the log of a server, and one login in a
-/// thousand lines.
+/// Attempts of strangers, as they fill the logs of servers, and one login in a
+/// thousand lines. The lines of two servers take turns.
 fn log(directory: &Path) -> io::Result<PathBuf> {
-    let path = directory.join("auth.log");
+    let path = directory.join("central.log");
     if path
         .metadata()
         .is_ok_and(|metadata| metadata.len() >= LOG_SIZE)
@@ -135,7 +135,10 @@ fn log(directory: &Path) -> io::Result<PathBuf> {
                 number % 251
             )
         };
-        let line = format!("{time}.123456+00:00 web1 sshd-session[{number}]: {message}\n");
+        let line = format!(
+            "{time}.123456+00:00 web{} sshd-session[{number}]: {message}\n",
+            number % 2
+        );
         file.write_all(line.as_bytes())?;
         size += line.len() as u64;
         number += 1;

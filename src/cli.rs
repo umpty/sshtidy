@@ -10,7 +10,7 @@ use clap::{CommandFactory, Parser};
 use jiff::Timestamp;
 use jiff::civil::Date;
 
-use crate::audit::{Account, Logged, Report, audit};
+use crate::audit::{Account, Logged, Logs, Report, audit};
 use crate::authorized;
 use crate::directory::{self, Remark};
 use crate::input;
@@ -23,6 +23,8 @@ const FOUND: u8 = 1;
 const WRONG_USAGE: u8 = 2;
 const UNFINISHED: u8 = 3;
 const LARGEST_AUTHORIZED: u64 = 16 << 20;
+/// How many servers of a log a message names.
+const MOST_NAMES: usize = 5;
 const STANDARD_INPUT: &str = "standard input";
 
 const HELP: &str = "\
@@ -32,10 +34,12 @@ read only when it is named here. A name before a file says whose it is. For
 or .txt. For --log it is HOST, by default the one in each line.
 Write ./a=b for a file with = in its name.
 
-LAST USED names the line of the log with the last login. \"no proof\" names the
-days of the log in which no login with the key was found. That does not make the
-key unused: a server that asks for a second factor often logs only that. \"no
-log\" means that no log of the server was given.
+LAST USED names the line of the log with the last login. A login with a
+certificate is also one of the key that signed it. \"no proof\" names the days of
+the log, and how many of them have a line, in which no login with the key was
+found. That does not make the key unused: a server that asks for a second factor
+often logs only that. \"unclear\" is the same with something in the log that could
+not be read. \"no log\" means that no log of the server was given.
 
 A key is weak when it is DSA, RSA under 2048 bits, or a private key that other
 users can reach.
@@ -248,12 +252,11 @@ fn run(cli: &Cli) -> ExitCode {
         .iter()
         .filter_map(|source| account(source, &mut remarks))
         .collect();
-    let logs: Vec<_> = cli
-        .log
-        .iter()
-        .flat_map(|source| logged(source, &mut remarks))
-        .collect();
-    let report = audit(directory, &accounts, &logs, remarks);
+    let mut logs = Logs::default();
+    for source in &cli.log {
+        logged(source, &mut logs, &mut remarks);
+    }
+    let report = audit(directory, &accounts, logs, Timestamp::now(), remarks);
     let columns = if cli.authorized.is_empty() && cli.log.is_empty() {
         Columns::Keys
     } else {
@@ -297,12 +300,33 @@ fn account(source: &Source, remarks: &mut Vec<Remark>) -> Option<Account> {
         }
     };
     let authorized = authorized::parse(&content);
-    if let Some(first) = authorized.wrong.first() {
-        let lines = text::count(authorized.wrong.len() as u64, "line");
-        remarks.push(Remark::note(format!(
-            "{lines} of {} hold no key that opens an account, the first is line {first}",
+    let lines = |lines: &[u64]| {
+        let first = lines.first()?;
+        let count = text::count(lines.len() as u64, "line");
+        Some(format!(
+            "{count} of {}, the first is line {first}",
             text::path(&file)
+        ))
+    };
+    let is_unknown = |entry: &&authorized::Entry| {
+        entry
+            .options
+            .refused
+            .as_ref()
+            .is_some_and(|refusal| refusal.is_unknown)
+    };
+    let unknown = authorized.entries.iter().filter(is_unknown);
+    let unknown: Vec<u64> = unknown.map(|entry| entry.line).collect();
+    if let Some(lines) = lines(&authorized.strange) {
+        remarks.push(Remark::failure(format!("cannot read the key in {lines}")));
+    }
+    if let Some(lines) = lines(&unknown) {
+        remarks.push(Remark::failure(format!(
+            "cannot read the options in {lines}"
         )));
+    }
+    if let Some(lines) = lines(&authorized.empty) {
+        remarks.push(Remark::note(format!("there is no key in {lines}")));
     }
     let (user, host) = source.name.as_ref()?.rsplit_once('@')?;
     let (user, host) = (user.to_owned(), host.to_owned());
@@ -314,7 +338,7 @@ fn account(source: &Source, remarks: &mut Vec<Remark>) -> Option<Account> {
     })
 }
 
-fn logged(source: &Source, remarks: &mut Vec<Remark>) -> Vec<Logged> {
+fn logged(source: &Source, logs: &mut Logs, remarks: &mut Vec<Remark>) {
     let file = source.shown();
     let log = if source.is_standard_input() {
         read_log(io::stdin().lock(), today())
@@ -324,26 +348,64 @@ fn logged(source: &Source, remarks: &mut Vec<Remark>) -> Vec<Logged> {
             read_log(open, changed)
         })
     };
-    let log = match log {
+    let mut log = match log {
         Ok(log) => log,
         Err(error) => {
             remarks.push(Remark::unread(&file, &error));
-            return Vec::new();
+            logs.unread.push(source.name.clone());
+            return;
         }
     };
-    remarks.extend(doubts(&log, &file));
-    let name = |server: &log::Server| source.name.clone().unwrap_or_else(|| server.name.clone());
-    log.servers
-        .into_iter()
-        .map(|mut server| {
-            server.name = name(&server);
-            Logged {
-                file: file.clone(),
-                server,
-                is_year_guessed: log.is_year_guessed,
-            }
-        })
-        .collect()
+    let doubts = doubts(&log, &file);
+    let is_unclear = doubts.iter().any(|doubt| doubt.is_failure);
+    remarks.extend(doubts);
+    if let Some(name) = &source.name {
+        remarks.extend(give_name(&mut log.servers, name, &file));
+    }
+    logs.read
+        .extend(log.servers.into_iter().map(|server| Logged {
+            file: file.clone(),
+            server,
+            is_year_guessed: log.is_year_guessed,
+            is_unclear,
+        }));
+}
+
+/// Gives the name of the user to the server in a log. With several servers it
+/// could only be wrong for all but one.
+fn give_name(servers: &mut [log::Server], name: &str, file: &Path) -> Option<Remark> {
+    let mut with_sshd: Vec<_> = servers
+        .iter_mut()
+        .filter(|server| server.has_sshd)
+        .collect();
+    if let [server] = &mut with_sshd[..] {
+        name.clone_into(&mut server.name);
+        return None;
+    }
+    if with_sshd.is_empty() {
+        return None;
+    }
+    let is_there = with_sshd
+        .iter()
+        .any(|server| server.name.eq_ignore_ascii_case(name));
+    let mut names: Vec<_> = with_sshd
+        .iter()
+        .map(|server| text::name(&server.name))
+        .collect();
+    names.sort();
+    let more = names.len().saturating_sub(MOST_NAMES);
+    names.truncate(MOST_NAMES);
+    let mut names = names.join(", ");
+    if more > 0 {
+        names = format!("{names} and {more} more");
+    }
+    let file = text::path(file);
+    let text = format!("{file} is a log of several servers, which keep their own names: {names}");
+    Some(if is_there {
+        Remark::note(text)
+    } else {
+        Remark::failure(format!("{text}. None is {}", text::name(name)))
+    })
 }
 
 fn doubts(log: &log::Log, file: &Path) -> Vec<Remark> {
