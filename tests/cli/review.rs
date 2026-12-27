@@ -445,6 +445,41 @@ fn limits_say_what_is_given_back_and_what_a_certificate_takes() {
 }
 
 #[test]
+fn an_unknown_option_of_a_certificate_changes_the_exit_code() {
+    let lab = Lab::new();
+    lab.key("ssh/key", &["-t", "ed25519"]);
+    lab.key("ca", &["-t", "ed25519"]);
+    let option = "critical:made-up=x";
+    lab.keygen(&[
+        "-q",
+        "-s",
+        "ca",
+        "-I",
+        "me",
+        "-n",
+        "root",
+        "-O",
+        option,
+        "ssh/key.pub",
+    ]);
+    lab.write(
+        "root@web1.keys",
+        format!("cert-authority {}", lab.public("ca")),
+    );
+    let run = lab.run(&["ssh", "-a", "root@web1.keys"]);
+    assert_eq!(run.code, Some(1));
+    assert!(
+        run.stderr
+            .contains("cannot read every option of the certificate me")
+    );
+    assert!(
+        has(&run, "refused: unknown option of its certificate"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
 fn the_earlier_of_two_ends_counts() {
     let lab = Lab::new();
     lab.key("ssh/key", &["-t", "ed25519"]);
@@ -501,6 +536,7 @@ fn the_last_login_is_found_over_time_zones() {
 fn what_could_hide_a_login_makes_the_answer_unclear() {
     let lab = Lab::new();
     let key = lab.key("ssh/key", &["-t", "ed25519"]);
+    lab.key("ssh/spare", &["-t", "ed25519"]);
     lab.write("root@web1.keys", lab.public("ssh/key"));
     let known = password("2026-12-20T01:00:00Z", "web1", "ops");
     let line = login("2026-12-20T01:00:00Z", "web1", "root", &key);
@@ -523,6 +559,8 @@ fn what_could_hide_a_login_makes_the_answer_unclear() {
     }
     lab.write("log", &known);
     let run = lab.run(&["ssh", "-a", "root@web1.keys", "-l", "log", "-l", "gone"]);
+    let spare = "spare ed25519 no unclear 2026-12-20 to 2026-12-20 nothing seen";
+    assert!(has(&run, spare), "{}", run.stdout);
     assert!(
         has(&run, "unclear 2026-12-20 to 2026-12-20 root@web1"),
         "{}",
