@@ -416,7 +416,17 @@ fn of_sshd(line: &[u8]) -> Option<&[u8]> {
         }
         None => program,
     };
-    matches!(name, b"sshd" | b"sshd-session" | b"sshd-auth").then_some(message)
+    if !matches!(name, b"sshd" | b"sshd-session" | b"sshd-auth") {
+        return None;
+    }
+    // Solaris writes a number of its own before the message.
+    match message.strip_prefix(b"[ID ") {
+        Some(numbered) => {
+            let end = numbered.iter().position(|byte| *byte == b']')?;
+            Some(numbered[end + 1..].trim_ascii_start())
+        }
+        None => Some(message),
+    }
 }
 
 enum Meaning {
@@ -495,6 +505,10 @@ mod tests {
             format!("Dec 27 18:46:41 web1 {message}"),
             format!("Dec 27 18:46:41 web1 auth.info {message}"),
             format!("2026-12-27T18:46:41 web1 {message}"),
+            format!(
+                "Dec 27 18:46:41 web1 {}",
+                message.replace("]: ", "]: [ID 800047 auth.info] ")
+            ),
             format!(
                 "Dec 27 18:46:41 web1 {}",
                 message.replace("sshd[1]", "sshd-session[1]")
@@ -620,6 +634,23 @@ mod tests {
         lines.extend(b"\nDec 27 18:46:41 web1 cron: hello\n");
         let log = read(lines.as_slice(), date(2026, 12, 28)).unwrap();
         assert_eq!(log.servers[0].days.len(), 1);
+    }
+
+    #[test]
+    fn a_long_line_is_kept_up_to_its_limit() {
+        let mut source =
+            BufReader::with_capacity(1000, io::repeat(b'x').take(3 * LONGEST_LINE as u64));
+        let mut line = Vec::new();
+        assert!(next_line(&mut source, &mut line).unwrap());
+        assert_eq!(line.len(), LONGEST_LINE);
+    }
+
+    #[test]
+    fn too_many_servers_end_the_reading() {
+        let lines: Vec<_> = (0..=MOST)
+            .map(|n| format!("Dec 27 18:46:41 web{n} a: b"))
+            .collect();
+        assert!(read(lines.join("\n").as_bytes(), date(2026, 12, 28)).is_err());
     }
 
     #[test]

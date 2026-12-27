@@ -25,7 +25,7 @@ const LONG_SILENCE: i32 = 7;
 /// An `authorized_keys` file and the account that it belongs to.
 #[derive(Debug)]
 pub struct Account {
-    pub user: Option<String>,
+    pub user: String,
     pub host: String,
     pub file: PathBuf,
     pub authorized: Authorized,
@@ -76,7 +76,7 @@ pub struct Key {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Access {
-    pub user: Option<String>,
+    pub user: String,
     pub host: String,
     /// Whether the `authorized_keys` file of the account has the key. `None`
     /// when no such file was given.
@@ -344,7 +344,6 @@ impl Evidence<'_> {
                         if !seen[index] {
                             seen[index] = true;
                             accesses.push(Access {
-                                user: Some(login.user.clone()),
                                 last_used: Some(login.proof.clone()),
                                 ..access.clone()
                             });
@@ -354,7 +353,7 @@ impl Evidence<'_> {
                 let is_there = |other: &Access| {
                     other.host == access.host
                         && other.is_authority == access.is_authority
-                        && (other.user == access.user || access.user.is_none())
+                        && other.user == access.user
                 };
                 if !is_used && !accesses.iter().any(is_there) {
                     accesses.push(Access {
@@ -376,7 +375,7 @@ impl Evidence<'_> {
                 listed: (has_file && login.authority.is_none()).then_some(false),
                 by_certificate: login.authority.is_some(),
                 last_used: Some(login.proof),
-                ..Access::new(Some(login.user), login.host)
+                ..Access::new(login.user, login.host)
             }
         }));
         accesses
@@ -425,7 +424,7 @@ impl Evidence<'_> {
             .filter(|log| same_host(&log.server.name, &account.host));
         let others = logs
             .flat_map(|log| &log.server.others)
-            .filter(|(user, _)| account.user.as_ref().is_none_or(|account| account == *user));
+            .filter(|(user, _)| account.user == **user);
         let (mut count, mut last) = (0, None);
         for (_, other) in others {
             count += other.count;
@@ -530,13 +529,12 @@ struct Used {
 
 impl Used {
     fn is_to(&self, account: &Account) -> bool {
-        same_host(&self.host, &account.host)
-            && account.user.as_ref().is_none_or(|user| *user == self.user)
+        same_host(&self.host, &account.host) && account.user == self.user
     }
 }
 
 impl Access {
-    fn new(user: Option<String>, host: String) -> Self {
+    fn new(user: String, host: String) -> Self {
         Self {
             user,
             host,
@@ -570,9 +568,9 @@ fn listed(
         None => false,
         Some(_) if is_same => false,
         Some(authority) => {
-            let user = account.user.as_deref();
             let certificate = certificates.iter().find(|certificate| {
-                Some(certificate.authority) == signer && authority.accepts(certificate, user)
+                Some(certificate.authority) == signer
+                    && authority.accepts(certificate, &account.user)
             });
             if let Some(end) = certificate.and_then(|certificate| certificate.until) {
                 let end = day(end);
@@ -710,4 +708,23 @@ fn missing(directory: &Directory) -> (Vec<Named>, Vec<Remark>) {
         remarks.push(Remark::failure(text.to_owned()));
     }
     (missing, remarks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_short_name_is_the_first_part_of_a_full_one() {
+        for (one, other, expected) in [
+            ("web1", "WEB1", true),
+            ("web1", "web1.example.com", true),
+            ("web1.example.com", "web1", true),
+            ("web1.example.com", "web1.example.org", false),
+            ("web1", "web10.example.com", false),
+            ("10", "10.0.0.1", false),
+        ] {
+            assert_eq!(same_host(one, other), expected, "{one} {other}");
+        }
+    }
 }

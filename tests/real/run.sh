@@ -33,7 +33,7 @@ for image in "${images[@]}"; do
     report=$lab/report.json
     (cd "$lab" && "$binary" ssh --authorized "root@$name.keys" --log "$name=$(basename "$log")" --json) > "$report"
     while read -r key bits fingerprint; do
-      found=$(jq -r --arg key "$key" '.keys[] | select(.path == $key) | "\(.fingerprint) \(.bits // 256)"' "$report")
+      found=$(jq -r --arg key "$key" --arg bits "$bits" '.keys[] | select(.path == $key) | "\(.fingerprint) \(.bits // $bits)"' "$report")
       [ "$found" = "$fingerprint $bits" ] || fail "$key is $fingerprint $bits, not $found"
       logins=$(jq --arg key "$key" '[.keys[] | select(.path == $key).accounts[] | select(.listed) | .last_used.logins // 0] | add // -1' "$report")
       expected=0

@@ -21,7 +21,7 @@ Run on 2026-12-28 in a container with Debian 13, on made-up keys, a real sshd 10
 
 | Tool | Used or read | Gets right | Gets wrong | We take |
 |---|---|---|---|---|
-| Keyward 1.2.0 (MIT) | Used | Lists the keys with type, size, passphrase and the hosts of the config. Finds short keys, open permissions and certificates that end | Says nothing about accounts or use. Grades a directory with one key without a passphrase as F. Does not follow `Include` | Listing passphrase and hosts next to each key |
+| Keyward 1.2.0 (MIT) | Used | Lists the keys with type, size, passphrase and the hosts of the config. Finds short keys, open permissions and certificates that end | Says nothing about accounts or use. Counts every key without a passphrase as critical, and exits 0 all the same unless asked otherwise. `Include` is on its roadmap | Listing passphrase and hosts next to each key |
 | ssh-key-audit 1.0.0 of int3erlud3 (MIT) | Used | Reads `authorized_keys` and the log of one server, and shows who came in with which key | Looks from one server, not from the keys that you have. Does not show a key that is listed and was never used. Does not say which days the log covers. Reports a login by a certificate as a key that is not present, while its authority is in the file | The states of a login |
 | sshkey-audit of chasebuilds (MIT) | Read | Compares many servers with a list of owners | Nothing about use | Nothing |
 | ssh-audit 3.9 (MIT) | Read | The algorithms of a server | Not about the keys of users | Nothing |
@@ -69,7 +69,7 @@ One command installs and updates it on Linux and macOS, with the umpty installer
 | Input | Defended against |
 |---|---|
 | Arguments | Parsed into types first. A file without a clear owner is refused, because a wrong name would join the wrong log |
-| The directory | Links to directories are not followed. Pipes, devices and sockets are never opened. At most 10,000 files, 16 levels deep, and 1 MiB of each |
+| The directory | Links to directories are not followed. Pipes, devices and sockets in it are never opened. At most 10,000 files, 16 levels deep, and 1 MiB of each |
 | Private keys | Lengths are checked before use. The private part is stepped over and is in no message. A `.pub` file is believed only when the key itself hides which one it is, and the output says so |
 | The config | Read, never run and never handed to ssh. Includes and keys outside of the directory are named and not opened. `~/.ssh` means the directory that was given, so a copy is read as a copy |
 | `authorized_keys` | At most 16 MiB. The values of options are not shown, because a command can hold a secret |

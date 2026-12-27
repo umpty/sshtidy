@@ -1,7 +1,8 @@
-//! Opens the files that were named, and nothing that is not a plain file.
+//! Opens the files that were named.
 
 use std::fs::File;
 use std::io::{self, Read};
+use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
 
 /// Reads a whole file of at most `limit` bytes.
@@ -21,13 +22,14 @@ pub fn take(source: impl Read, limit: u64) -> io::Result<Vec<u8>> {
     Ok(content)
 }
 
-/// Opens a plain file. A pipe would wait forever, and a device never ends.
+/// Opens a plain file, or the pipe that a shell makes of `<(command)`. A device
+/// never ends.
 pub fn open(path: &Path) -> io::Result<File> {
     let metadata = path.metadata()?;
     if metadata.is_dir() {
         return Err(io::Error::other("it is a directory"));
     }
-    if !metadata.is_file() {
+    if !metadata.is_file() && !metadata.file_type().is_fifo() {
         return Err(io::Error::other("it is not a plain file"));
     }
     File::open(path)

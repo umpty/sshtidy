@@ -92,12 +92,18 @@ fn never_shows_a_private_part() {
             &format!("ssh/{index:02}.odd"),
             file.replace("\n-----END", "!\n-----END"),
         );
-        lab.write("wrong.keys", &file);
+        lab.write("root@wrong.keys", &file);
         secrets.retain(|secret| secret.len() == 12 && !public.contains(secret.as_str()));
         for arguments in [
             &["ssh"][..],
             &["ssh", "--json"],
-            &["ssh", "--authorized", "wrong.keys", "--log", "wrong.keys"],
+            &[
+                "ssh",
+                "--authorized",
+                "root@wrong.keys",
+                "--log",
+                "root@wrong.keys",
+            ],
         ] {
             let run = lab.run(arguments);
             assert_eq!(run.code, Some(1));
@@ -194,7 +200,7 @@ fn check_fails_only_for_what_is_weak() {
     assert_eq!(lab.run(&["ssh"]).code, Some(0));
     lab.mode("ssh/fine", 0o600);
     lab.key("short", &["-t", "rsa", "-b", "1024"]);
-    let arguments = ["ssh", "--check", "--authorized", "web1=short.pub"];
+    let arguments = ["ssh", "--check", "--authorized", "root@web1=short.pub"];
     assert_eq!(lab.run(&arguments).code, Some(1));
 }
 
@@ -212,11 +218,11 @@ fn names_what_it_cannot_read() {
             "cannot read ssh: it is a directory",
         ),
         (
-            &["ssh", "--authorized", "web1=nowhere"],
+            &["ssh", "--authorized", "root@web1=nowhere"],
             "cannot read nowhere: No such file",
         ),
         (
-            &["ssh", "--authorized", "web1=/dev/null"],
+            &["ssh", "--authorized", "root@web1=/dev/null"],
             "it is not a plain file",
         ),
     ] {
@@ -245,4 +251,43 @@ fn names_what_it_cannot_read() {
     assert_eq!(run.code, Some(1));
     assert!(run.stderr.contains("found no public key in ssh/odd.pub"));
     assert!(run.stderr.contains("cannot read ssh/broken: No such file"));
+}
+
+#[test]
+fn a_certificate_of_a_server_is_no_certificate_of_a_key() {
+    let lab = Lab::new();
+    lab.key("ssh/key", &["-t", "ed25519"]);
+    lab.key("ca", &["-t", "ed25519"]);
+    lab.keygen(&["-q", "-h", "-s", "ca", "-I", "web1", "ssh/key.pub"]);
+    let run = lab.run(&["ssh"]);
+    assert!(!run.stdout.contains("certificate"));
+    assert!(
+        run.stderr
+            .contains("found no public key in ssh/key-cert.pub")
+    );
+}
+
+#[test]
+fn stops_at_too_many_files_and_too_large_ones() {
+    let lab = Lab::new();
+    for index in 0..=10_000 {
+        lab.write(&format!("ssh/{index}"), "");
+    }
+    let run = lab.run(&["ssh"]);
+    assert_eq!(run.code, Some(1));
+    assert_eq!(
+        run.stderr
+            .matches("stopped in ssh after 10000 files")
+            .count(),
+        1
+    );
+
+    let lab = Lab::new();
+    lab.write("root@web1.keys", vec![b'\n'; (16 << 20) + 1]);
+    let run = lab.run(&["ssh", "-a", "root@web1.keys"]);
+    assert_eq!(run.code, Some(1));
+    assert!(
+        run.stderr
+            .contains("cannot read root@web1.keys: it is larger than 16 MiB")
+    );
 }

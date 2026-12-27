@@ -28,8 +28,8 @@ const STANDARD_INPUT: &str = "standard input";
 const HELP: &str = "\
 Nothing is changed and no server is contacted. A file outside of DIRECTORY is
 read only when it is named here. A name before a file says whose it is. For
---authorized it is USER@HOST or HOST, by default the name of the file without
-.keys, .pub or .txt. For --log it is HOST, by default the one in each line.
+--authorized it is USER@HOST, by default the name of the file without .keys, .pub
+or .txt. For --log it is HOST, by default the one in each line.
 Write ./a=b for a file with = in its name.
 
 LAST USED names the line of the log with the last login. \"no proof\" names the
@@ -48,6 +48,7 @@ users can reach.
   missing    keys that the config names and that are not there
   failures   what could not be read or compared
   notes      what was left out
+https://github.com/umpty/sshtidy/blob/main/docs/json.md describes each field.
 
 Exit codes:
   0  done. With --check also: nothing is weak
@@ -65,12 +66,12 @@ struct Cli {
     /// The directory with the keys, such as ~/.ssh
     #[arg(required_unless_present_any = ["completions", "man"])]
     directory: Option<PathBuf>,
-    #[arg(help = "The authorized_keys file of an account. Can be given more than once")]
-    #[arg(long, short, value_name = "[NAME=]FILE", value_parser = Source::account)]
+    #[arg(help = "The authorized_keys file of the account USER@HOST. Can be given more than once")]
+    #[arg(long, short, value_name = "[ACCOUNT=]FILE", value_parser = Source::account)]
     authorized: Vec<Source>,
     /// The log of a server, also packed by gzip, or - for standard input, as from
     /// journalctl -o short-iso. Can be given more than once
-    #[arg(long, short, value_name = "[NAME=]FILE", value_parser = Source::log)]
+    #[arg(long, short, value_name = "[HOST=]FILE", value_parser = Source::log)]
     log: Vec<Source>,
     /// Exit with 1 when a key is weak
     #[arg(long)]
@@ -134,12 +135,13 @@ impl Source {
                 .iter()
                 .find_map(|end| file.strip_suffix(end))
                 .unwrap_or(&file);
-            if !is_name(name) || name == "-" || name.starts_with("authorized_keys") {
-                return Err("say whose it is, as in deploy@web1=FILE".to_owned());
-            }
-            source.name = Some(name.to_owned());
+            source.name = Some(name.to_owned()).filter(|name| is_name(name));
         }
-        Ok(source)
+        if source.name.as_ref().is_some_and(|name| name.contains('@')) {
+            Ok(source)
+        } else {
+            Err("say whose it is, as in deploy@web1=FILE".to_owned())
+        }
     }
 
     fn is_standard_input(&self) -> bool {
@@ -302,11 +304,8 @@ fn account(source: &Source, remarks: &mut Vec<Remark>) -> Option<Account> {
             text::path(&file)
         )));
     }
-    let name = source.name.clone().unwrap_or_default();
-    let (user, host) = match name.rsplit_once('@') {
-        Some((user, host)) => (Some(user.to_owned()), host.to_owned()),
-        None => (None, name),
-    };
+    let (user, host) = source.name.as_ref()?.rsplit_once('@')?;
+    let (user, host) = (user.to_owned(), host.to_owned());
     Some(Account {
         user,
         host,

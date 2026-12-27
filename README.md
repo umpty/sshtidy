@@ -35,7 +35,7 @@ To see what the keys open, fetch the `authorized_keys` file and the log of each 
 ```sh
 scp deploy@web1:.ssh/authorized_keys deploy@web1.keys
 ssh root@web1 journalctl -t sshd -t sshd-session -o short-iso > web1.log
-sshtidy ~/.ssh --authorized deploy@web1.keys --log web1.log
+sshtidy ~/.ssh --authorized deploy@web1.keys --log web1=web1.log
 ```
 
 With the files of two servers:
@@ -68,7 +68,7 @@ sshtidy ~/.ssh --check
 sshtidy ~/.ssh --json
 ```
 
-`sshtidy --help` describes every option, the names before a file, the JSON and the exit codes. `sshtidy --completions <shell>` prints a completion script and `sshtidy --man` the manual page.
+`sshtidy --help` describes every option, the names before a file and the exit codes, and [docs/json.md](docs/json.md) the JSON. `sshtidy --completions <shell>` prints a completion script and `sshtidy --man` the manual page.
 
 ### What the answers mean
 
