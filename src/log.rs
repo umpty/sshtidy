@@ -416,7 +416,17 @@ fn of_sshd(line: &[u8]) -> Option<&[u8]> {
         }
         None => program,
     };
-    matches!(name, b"sshd" | b"sshd-session" | b"sshd-auth").then_some(message)
+    if !matches!(name, b"sshd" | b"sshd-session" | b"sshd-auth") {
+        return None;
+    }
+    // Solaris writes a number of its own before the message.
+    match message.strip_prefix(b"[ID ") {
+        Some(numbered) => {
+            let end = numbered.iter().position(|byte| *byte == b']')?;
+            Some(numbered[end + 1..].trim_ascii_start())
+        }
+        None => Some(message),
+    }
 }
 
 enum Meaning {
@@ -495,6 +505,10 @@ mod tests {
             format!("Dec 27 18:46:41 web1 {message}"),
             format!("Dec 27 18:46:41 web1 auth.info {message}"),
             format!("2026-12-27T18:46:41 web1 {message}"),
+            format!(
+                "Dec 27 18:46:41 web1 {}",
+                message.replace("]: ", "]: [ID 800047 auth.info] ")
+            ),
             format!(
                 "Dec 27 18:46:41 web1 {}",
                 message.replace("sshd[1]", "sshd-session[1]")

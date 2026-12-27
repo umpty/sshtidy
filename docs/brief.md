@@ -21,7 +21,7 @@ Run on 2026-12-28 in a container with Debian 13, on made-up keys, a real sshd 10
 
 | Tool | Used or read | Gets right | Gets wrong | We take |
 |---|---|---|---|---|
-| Keyward 1.2.0 (MIT) | Used | Lists the keys with type, size, passphrase and the hosts of the config. Finds short keys, open permissions and certificates that end | Says nothing about accounts or use. Grades a directory with one key without a passphrase as F. Does not follow `Include` | Listing passphrase and hosts next to each key |
+| Keyward 1.2.0 (MIT) | Used | Lists the keys with type, size, passphrase and the hosts of the config. Finds short keys, open permissions and certificates that end | Says nothing about accounts or use. Counts every key without a passphrase as critical, and exits 0 all the same unless asked otherwise. `Include` is on its roadmap | Listing passphrase and hosts next to each key |
 | ssh-key-audit 1.0.0 of int3erlud3 (MIT) | Used | Reads `authorized_keys` and the log of one server, and shows who came in with which key | Looks from one server, not from the keys that you have. Does not show a key that is listed and was never used. Does not say which days the log covers. Reports a login by a certificate as a key that is not present, while its authority is in the file | The states of a login |
 | sshkey-audit of chasebuilds (MIT) | Read | Compares many servers with a list of owners | Nothing about use | Nothing |
 | ssh-audit 3.9 (MIT) | Read | The algorithms of a server | Not about the keys of users | Nothing |
