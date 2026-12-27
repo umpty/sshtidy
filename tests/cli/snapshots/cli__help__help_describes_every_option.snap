@@ -1,0 +1,63 @@
+---
+source: tests/cli/help.rs
+expression: "String::from_utf8(output.stdout).unwrap()"
+---
+Shows which SSH keys still open an account, which show no sign of use and which
+are weak
+
+Usage: sshtidy [OPTIONS] [DIRECTORY]
+
+Arguments:
+  [DIRECTORY]  The directory with the keys, such as ~/.ssh
+
+Options:
+  -a, --authorized <[NAME=]FILE>
+          The authorized_keys file of an account. Can be given more than once
+  -l, --log <[NAME=]FILE>
+          The log of a server, also packed by gzip, or - for standard input, as
+          from journalctl -o short-iso. Can be given more than once
+      --check
+          Exit with 1 when a key is weak
+      --json
+          Write JSON
+      --completions <SHELL>
+          Print the completion script for a shell [possible values: bash,
+          elvish, fish, powershell, zsh]
+      --man
+          Print the manual page
+  -h, --help
+          Print help
+  -V, --version
+          Print version
+
+Nothing is changed and no server is contacted. A file outside of DIRECTORY is
+read only when it is named here. A name before a file says whose it is. For
+--authorized it is USER@HOST or HOST, by default the name of the file without
+.keys, .pub or .txt. For --log it is HOST, by default the one in each line.
+Write ./a=b for a file with = in its name.
+
+LAST USED names the line of the log with the last login. "no proof" names the
+days of the log in which no login with the key was found. That does not make the
+key unused: a server that asks for a second factor often logs only that. "no
+log" means that no log of the server was given.
+
+A key is weak when it is DSA, RSA under 2048 bits, or a private key that other
+users can reach.
+
+--json writes one object:
+  version    1
+  keys       the keys in the directory
+  elsewhere  keys that open an account and are not in the directory
+  logs       the days that the logs cover, by server
+  missing    keys that the config names and that are not there
+  failures   what could not be read or compared
+  notes      what was left out
+
+Exit codes:
+  0  done. With --check also: nothing is weak
+  1  something could not be read or compared. With --check: something is weak
+  2  wrong usage
+  3  with --check: nothing weak was found, but something could not be read
+
+Example:
+  sshtidy ~/.ssh --authorized deploy@web1=web1.keys --log web1=auth.log
