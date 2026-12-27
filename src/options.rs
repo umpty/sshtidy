@@ -3,7 +3,7 @@
 
 use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::Offset;
-use jiff::{SignedDuration, Timestamp};
+use jiff::{SignedDuration, Timestamp, ToSpan};
 
 /// What `restrict` takes away and what can be given back by name.
 pub const PERMITS: [&str; 5] = [
@@ -16,6 +16,17 @@ pub const PERMITS: [&str; 5] = [
 /// The furthest that the zone of a server can be behind UTC.
 const FURTHEST_WEST: SignedDuration = SignedDuration::from_hours(12);
 const LONGEST_NAME: usize = 32;
+/// Every version takes this many options of one kind.
+const MOST: usize = 1000;
+/// The highest number of a tunnel.
+const LAST_TUNNEL: u64 = 0x7fff_fffd;
+const LONGEST_HOST: usize = 1024;
+/// Services that every list has. Whether another name is a port is known to the
+/// server only.
+const SERVICES: [&str; 14] = [
+    "domain", "ftp", "http", "https", "imap", "imaps", "ldap", "ldaps", "pop3", "pop3s", "smtp",
+    "ssh", "telnet", "www",
+];
 
 /// The moment from which a line or a certificate is of no use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +52,9 @@ pub struct Options {
     pub end: Option<End>,
     /// Why sshd refuses the line, whoever comes.
     pub refused: Option<Refusal>,
+    /// What only the server can tell about the line, such as the number of a
+    /// service.
+    pub unclear: Option<String>,
 }
 
 /// Why sshd does not let a key in.
@@ -80,7 +94,23 @@ impl Default for Options {
             principals: None,
             end: None,
             refused: None,
+            unclear: None,
         }
+    }
+}
+
+/// What a value means to sshd.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Right,
+    Wrong,
+    /// The server decides, or its version does.
+    Unclear,
+}
+
+impl From<bool> for Verdict {
+    fn from(is_right: bool) -> Self {
+        if is_right { Self::Right } else { Self::Wrong }
     }
 }
 
@@ -108,7 +138,12 @@ fn outside_quotes(text: &[u8], is_end: impl Fn(u8) -> bool) -> Option<usize> {
 
 pub fn parse(mut text: &[u8]) -> Options {
     let mut options = Options::default();
+    let mut number = 0;
     while !text.is_empty() {
+        number += 1;
+        if number > MOST {
+            options.unclear = Some("more options than some versions take".to_owned());
+        }
         let end = outside_quotes(text, |byte| byte == b',').unwrap_or(text.len());
         if let Err(refusal) = options.read(&text[..end]) {
             options.refused.get_or_insert(refusal);
@@ -149,38 +184,43 @@ impl Options {
         };
         let value = dequote(&value[1..])
             .ok_or_else(|| Refusal::known(format!("{name} without right quotes")))?;
-        let is_right = match name {
-            "command" => self.command.replace(value).is_none(),
-            "from" => !self.limits.contains(&name),
+        let verdict = match name {
+            "command" => self.command.replace(value).is_none().into(),
+            "from" => (!self.limits.contains(&name)).into(),
             "principals" => {
                 let names = String::from_utf8_lossy(&value);
                 let names = names.split(',').map(str::to_owned).collect();
-                self.principals.replace(names).is_none()
+                self.principals.replace(names).is_none().into()
             }
             "expiry-time" => match end_of(&value) {
-                Some(end) => {
+                Ok(end) => {
                     let earlier = self.end.filter(|before| before.surely < end.surely);
                     self.end = Some(earlier.unwrap_or(end));
-                    true
+                    Verdict::Right
                 }
-                None => false,
+                Err(verdict) => verdict,
             },
-            "environment" => is_environment(&value),
+            "environment" => is_environment(&value).into(),
             "tunnel" => {
-                value == b"any" || (!value.is_empty() && value.iter().all(u8::is_ascii_digit))
+                let is_number = number(&value).is_some_and(|number| number <= LAST_TUNNEL);
+                (is_number || value.eq_ignore_ascii_case(b"any")).into()
             }
-            _ => is_permit(&value, name == "permitlisten"),
+            _ => permit(&value, name == "permitlisten"),
         };
         if matches!(name, "command" | "from" | "permitopen" | "permitlisten")
             && !self.limits.contains(&name)
         {
             self.limits.push(name);
         }
-        if is_right {
-            Ok(())
-        } else {
-            Err(Refusal::known(format!("wrong {name}")))
+        match verdict {
+            Verdict::Right => {}
+            Verdict::Wrong => return Err(Refusal::known(format!("wrong {name}"))),
+            Verdict::Unclear => {
+                let reason = format!("what {name} says depends on the server");
+                self.unclear.get_or_insert(reason);
+            }
         }
+        Ok(())
     }
 
     /// Reads an option without a value, and tells whether it is one.
@@ -253,45 +293,101 @@ fn is_environment(value: &[u8]) -> bool {
     end > 0 && value[..end].iter().all(is_name)
 }
 
-/// `host:port`, and for listening also a port alone.
-fn is_permit(value: &[u8], is_listening: bool) -> bool {
-    let value = String::from_utf8_lossy(value);
-    let port = match value.rsplit_once(':') {
-        Some((_, port)) => port,
-        None if is_listening => &value,
-        None => return false,
-    };
-    port == "*" || port.parse::<u16>().is_ok_and(|port| port > 0)
+/// Reads a number as `strtonum` does: with space before it and a sign.
+fn number(text: &[u8]) -> Option<u64> {
+    let text = std::str::from_utf8(text).ok()?;
+    let text = text.trim_start_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let number = digits.parse().unwrap_or(u64::MAX);
+    // Minus nothing is nothing, and below that is out of range.
+    let is_below = text.starts_with('-') && number > 0;
+    Some(if is_below { u64::MAX } else { number })
 }
 
-/// `20261231`, `202612312359` or `20261231235959`, with `Z` for UTC.
-fn end_of(value: &[u8]) -> Option<End> {
-    let text = std::str::from_utf8(value).ok()?.to_ascii_uppercase();
+/// `host:port` or `host/port`, and for listening also a port alone.
+fn permit(value: &[u8], is_listening: bool) -> Verdict {
+    let port = if is_listening && !value.contains(&b':') {
+        value
+    } else {
+        let start = if value.starts_with(b"[") {
+            value
+                .iter()
+                .position(|byte| *byte == b']')
+                .map(|end| end + 1)
+        } else {
+            Some(0)
+        };
+        let Some(start) = start else {
+            return Verdict::Wrong;
+        };
+        let rest = &value[start..];
+        let end = match rest {
+            [b':' | b'/', ..] => Some(0),
+            _ if start > 0 => None,
+            _ => rest.iter().position(|byte| matches!(byte, b':' | b'/')),
+        };
+        match end {
+            Some(end) if start + end <= LONGEST_HOST => &rest[end + 1..],
+            _ => return Verdict::Wrong,
+        }
+    };
+    if port == b"*" {
+        return Verdict::Right;
+    }
+    if let Some(port) = number(port) {
+        return (1..=u64::from(u16::MAX)).contains(&port).into();
+    }
+    let is_service = |byte: &u8| byte.is_ascii_alphanumeric() || b"-_.+".contains(byte);
+    match std::str::from_utf8(port) {
+        Ok(name) if SERVICES.contains(&name) => Verdict::Right,
+        _ if !port.is_empty() && port.iter().all(is_service) => Verdict::Unclear,
+        _ => Verdict::Wrong,
+    }
+}
+
+/// `20261231`, `202612312359` or `20261231235959`, with `Z` or `UTC` for UTC.
+fn end_of(value: &[u8]) -> Result<End, Verdict> {
+    let text = std::str::from_utf8(value).map_err(|_| Verdict::Wrong)?;
+    let text = text.to_ascii_uppercase();
     let digits = text.strip_suffix('Z').or_else(|| text.strip_suffix("UTC"));
     let is_universal = digits.is_some();
     let digits = digits.unwrap_or(&text);
-    if !matches!(digits.len(), 8 | 12 | 14) || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
+    if !matches!(digits.len(), 8 | 12 | 14) || !digits.is_ascii() {
+        return Err(Verdict::Wrong);
     }
-    let part = |at: usize| {
-        digits
-            .get(at..at + 2)
-            .map_or(Some(0), |part| part.parse().ok())
+    if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        // Some systems pass over a space or a sign in a number.
+        let is_odd = |byte: u8| byte.is_ascii_digit() || b" \t+-".contains(&byte);
+        return Err(if digits.bytes().all(is_odd) {
+            Verdict::Unclear
+        } else {
+            Verdict::Wrong
+        });
+    }
+    let part = |at: usize| -> i8 {
+        let part = digits.get(at..at + 2).and_then(|part| part.parse().ok());
+        part.unwrap_or(0)
     };
-    let day = Date::new(digits[..4].parse().ok()?, part(4)?, part(6)?).ok()?;
-    let time = Time::new(part(8)?, part(10)?, part(12)?.min(59), 0).ok()?;
-    if day.year() < 1970 {
-        return None;
+    let year: i16 = digits[..4].parse().map_err(|_| Verdict::Wrong)?;
+    let (month, day, second) = (part(4), part(6), part(12));
+    let time = Time::new(part(8), part(10), second.min(59), 0).map_err(|_| Verdict::Wrong)?;
+    if year < 1970 || !(1..=31).contains(&day) || second > 60 {
+        return Err(Verdict::Wrong);
     }
-    let moment = Offset::UTC
-        .to_timestamp(DateTime::from_parts(day, time))
-        .ok()?;
+    // February 31 is a few days into March.
+    let first = Date::new(year, month, 1).map_err(|_| Verdict::Wrong)?;
+    let day = first.saturating_add(i64::from(day - 1).days());
+    let moment = Offset::UTC.to_timestamp(DateTime::from_parts(day, time));
+    let moment = moment.unwrap_or(Timestamp::MAX);
     let surely = if is_universal {
         moment
     } else {
-        moment.checked_add(FURTHEST_WEST).ok()?
+        moment.checked_add(FURTHEST_WEST).unwrap_or(Timestamp::MAX)
     };
-    Some(End { day, surely })
+    Ok(End { day, surely })
 }
 
 #[cfg(test)]
@@ -321,8 +417,22 @@ mod tests {
             ("expiry-time=\"20261331\"", "wrong expiry-time"),
             ("environment=\"A\"", "wrong environment"),
             ("permitopen=\"host\"", "wrong permitopen"),
+            ("permitopen=\"8080\"", "wrong permitopen"),
+            ("permitopen=\"[::1\"", "wrong permitopen"),
+            ("permitopen=\"[::1]x:1\"", "wrong permitopen"),
+            ("permitopen=\"::1:22\"", "wrong permitopen"),
+            ("permitopen=\"host:\"", "wrong permitopen"),
+            ("permitopen=\"host:65536\"", "wrong permitopen"),
+            ("permitopen=\"host:-1\"", "wrong permitopen"),
             ("permitlisten=\"host:0\"", "wrong permitlisten"),
+            ("permitlisten=\"0\"", "wrong permitlisten"),
+            ("permitlisten=\"localhost/8080\"", "wrong permitlisten"),
             ("tunnel=\"x\"", "wrong tunnel"),
+            ("tunnel=\"0:1\"", "wrong tunnel"),
+            ("tunnel=\"2147483646\"", "wrong tunnel"),
+            ("expiry-time=\"20261232\"", "wrong expiry-time"),
+            ("expiry-time=\"2026123124\"", "wrong expiry-time"),
+            ("expiry-time=\"19691231\"", "wrong expiry-time"),
         ] {
             assert_eq!(refused(text).as_deref(), Some(expected), "{text}");
         }
@@ -341,8 +451,29 @@ mod tests {
             "environment=\"A_1=b\",tunnel=\"0\",tunnel=\"any\"",
             "permitopen=\"[::1]:22\",permitopen=\"h:*\",permitlisten=\"8080\"",
             "touch-required,no-verify-required",
+            "permitopen=\"localhost:http\",permitopen=\"localhost:ssh\"",
+            "permitopen=\"localhost/22\",permitopen=\"[::1]/22\",permitopen=\":22\"",
+            "permitopen=\"h: +022\",permitlisten=\"https\"",
+            "tunnel=\"ANY\",tunnel=\" +7\",tunnel=\"-0\"",
+            "expiry-time=\"20260231\",expiry-time=\"99991231\"",
+            "expiry-time=\"20261231235960utc\"",
         ] {
             assert_eq!(refused(text), None, "{text}");
+            assert_eq!(parse(text.as_bytes()).unclear, None, "{text}");
+        }
+    }
+
+    #[test]
+    fn leaves_to_the_server_what_only_it_knows() {
+        let many = "no-pty,".repeat(MOST + 1);
+        for text in [
+            "permitopen=\"db:my-service\"",
+            "permitlisten=\"my-service\"",
+            "expiry-time=\"2026 1 1\"",
+            &many,
+        ] {
+            assert_eq!(refused(text), None, "{text}");
+            assert!(parse(text.as_bytes()).unclear.is_some(), "{text}");
         }
     }
 

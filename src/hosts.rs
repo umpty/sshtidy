@@ -1,7 +1,7 @@
 //! Finds out which log belongs to which account. A log often has only the first
 //! part of the name of a server.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use crate::audit::{Account, Logs};
@@ -59,7 +59,26 @@ pub(crate) fn join(accounts: &[Account], logs: &mut Logs) -> Vec<Remark> {
     let read = logs.read.iter_mut().map(|log| &mut log.server.name);
     read.chain(logs.unread.iter_mut().flatten())
         .for_each(rename);
+    remarks.extend(unnamed(logs));
     remarks
+}
+
+/// Two servers can write the same name in their logs, which nothing here shows.
+fn unnamed(logs: &Logs) -> Vec<Remark> {
+    let mut files: BTreeMap<&str, usize> = BTreeMap::new();
+    for log in &logs.read {
+        if log.server.has_sshd && !log.is_named {
+            *files.entry(&log.server.name).or_default() += 1;
+        }
+    }
+    files.retain(|_, number| *number > 1);
+    let tell = |(name, number): (&str, usize)| {
+        Remark::note(format!(
+            "{number} logs count as one server, because each calls itself {}",
+            text::name(name)
+        ))
+    };
+    files.into_iter().map(tell).collect()
 }
 
 fn unclear(name: &str, hosts: &[&str], what: &str) -> Remark {
@@ -74,7 +93,7 @@ fn unclear(name: &str, hosts: &[&str], what: &str) -> Remark {
 
 /// `web1` and `web1.example.com` can be the same server, and two full names are
 /// only the same when they are equal.
-fn fits(one: &str, other: &str) -> bool {
+pub(crate) fn fits(one: &str, other: &str) -> bool {
     let is_short = |name: &str, full: &str| {
         let label = full.split('.').next().unwrap_or_default();
         !name.contains('.') && full.parse::<IpAddr>().is_err() && label.eq_ignore_ascii_case(name)
@@ -118,6 +137,7 @@ mod tests {
             },
             is_year_guessed: false,
             is_unclear: false,
+            is_named: false,
         };
         let accounts: Vec<_> = hosts.iter().map(account).collect();
         let mut logs = Logs {

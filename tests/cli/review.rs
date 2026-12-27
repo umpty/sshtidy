@@ -246,20 +246,24 @@ fn a_log_of_several_servers_keeps_their_names() {
     let lab = Lab::new();
     let key = lab.key("ssh/key", &["-t", "ed25519"]);
     lab.write("root@web1.keys", lab.public("ssh/key"));
+    lab.write("root@web2.keys", lab.public("ssh/key"));
     let other = password("2026-12-20T01:00:00Z", "web1", "ops");
-    lab.write(
-        "log",
-        [
-            &other[..],
-            &login("2026-12-20T02:00:00Z", "web2", "root", &key),
-        ]
-        .concat(),
-    );
-    let run = lab.run(&["ssh", "-a", "root@web1.keys", "-l", "web1=log"]);
-    assert_eq!(run.code, Some(0));
+    let used = login("2026-12-20T02:00:00Z", "web2", "root", &key);
+    lab.write("log", [&other[..], &used].concat());
+    let both = [
+        "ssh",
+        "-a",
+        "root@web1.keys",
+        "-a",
+        "root@web2.keys",
+        "-l",
+        "web1=log",
+    ];
+    let run = lab.run(&both);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
     assert!(
         run.stderr
-            .contains("log is a log of several servers, which keep their own names")
+            .contains("log is also a log of web2, which keeps its own name")
     );
     assert!(
         has(&run, "no proof 2026-12-20 to 2026-12-20 root@web1"),
@@ -270,9 +274,232 @@ fn a_log_of_several_servers_keeps_their_names() {
     let run = lab.run(&["ssh", "-a", "root@web1.keys", "-l", "web3=log"]);
     assert_eq!(run.code, Some(1));
     assert!(
-        run.stderr.contains("web1, web2. None is web3"),
+        run.stderr
+            .contains("log of web1, web2 and has no line of web3"),
         "{}",
         run.stderr
+    );
+}
+
+#[test]
+fn the_only_server_with_logins_is_not_renamed_to_another() {
+    let lab = Lab::new();
+    let key = lab.key("ssh/key", &["-t", "ed25519"]);
+    lab.write("root@web1.keys", lab.public("ssh/key"));
+    lab.write("root@web2.example.keys", lab.public("ssh/key"));
+    let used = login("2026-12-20T02:00:00Z", "web2", "root", &key);
+    let quiet = "2026-12-20T01:00:00Z web1 cron[1]: hello\n";
+    let both = [
+        "ssh",
+        "-a",
+        "root@web1.keys",
+        "-a",
+        "root@web2.example.keys",
+        "-l",
+        "web1=log",
+    ];
+    for (log, code) in [([quiet, &used].concat(), 0), (used.clone(), 1)] {
+        lab.write("log", log);
+        let run = lab.run(&both);
+        assert_eq!(run.code, Some(code), "{}", run.stderr);
+        assert!(has(&run, "no log root@web1"), "{}", run.stdout);
+        assert!(!run.stderr.contains("on web2"), "{}", run.stderr);
+        let report = lab.json(&both[1..]);
+        let row = &accounts(&report, "key")[1];
+        assert_eq!(
+            (&row["host"], &row["last_used"]["logins"]),
+            (&"web2.example".into(), &1.into())
+        );
+    }
+    // The name was given to tell two servers with one short name apart.
+    lab.write("root@web2.other.keys", lab.public("ssh/key"));
+    let files = [
+        "ssh",
+        "-a",
+        "root@web2.example.keys",
+        "-a",
+        "root@web2.other.keys",
+    ];
+    let run = lab.run(&[&files[..], &["-l", "web2.other=log"]].concat());
+    assert!(
+        has(&run, "2026-12-20, log line 1 root@web2.other"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn a_server_that_was_renamed_leaves_no_certain_answer() {
+    let lab = Lab::new();
+    let key = lab.key("ssh/key", &["-t", "ed25519"]);
+    lab.write("root@web1.keys", lab.public("ssh/key"));
+    let before = login("2026-12-19T02:00:00Z", "old", "root", &key);
+    let after = password("2026-12-20T01:00:00Z", "web1", "ops");
+    lab.write("log", [&before[..], &after].concat());
+    let run = lab.run(&["ssh", "-a", "root@web1.keys", "-l", "web1=log"]);
+    assert_eq!(run.code, Some(1));
+    assert!(
+        has(&run, "unclear 2026-12-20 to 2026-12-20 root@web1"),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stderr
+            .contains("log of old, which can be web1 under another name")
+    );
+    let run = lab.run(&["ssh", "-a", "root@web1.keys", "-l", "log"]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert!(
+        has(&run, "no proof 2026-12-20 to 2026-12-20 root@web1"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn a_doubt_is_about_one_server() {
+    let lab = Lab::new();
+    lab.key("ssh/key", &["-t", "ed25519"]);
+    lab.write("root@web1.keys", lab.public("ssh/key"));
+    lab.write("root@web2.keys", lab.public("ssh/key"));
+    let [one, two] = ["web1", "web2"].map(|host| password("2026-12-20T01:00:00Z", host, "ops"));
+    let odd = two.replace("Accepted password", "Accepted publickey");
+    lab.write("log", [&one[..], &two, &odd].concat());
+    let run = lab.run(&[
+        "ssh",
+        "-a",
+        "root@web1.keys",
+        "-a",
+        "root@web2.keys",
+        "-l",
+        "log",
+    ]);
+    assert_eq!(run.code, Some(1));
+    assert!(
+        run.stderr.contains("cannot compare 1 login to web2 in log"),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        has(&run, "no proof 2026-12-20 to 2026-12-20 root@web1"),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        has(&run, "unclear 2026-12-20 to 2026-12-20 root@web2"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn files_that_count_as_one_server_are_told() {
+    let lab = Lab::new();
+    for file in ["one", "two"] {
+        lab.write(file, password("2026-12-20T01:00:00Z", "web1", "ops"));
+    }
+    let note = "2 logs count as one server, because each calls itself web1";
+    let run = lab.run(&["ssh", "-l", "one", "-l", "two"]);
+    assert_eq!(run.code, Some(0));
+    assert!(run.stderr.contains(note), "{}", run.stderr);
+    let run = lab.run(&["ssh", "-l", "web1=one", "-l", "web1=two"]);
+    assert!(!run.stderr.contains(note), "{}", run.stderr);
+}
+
+#[test]
+fn an_opened_session_without_a_login_is_told() {
+    let lab = Lab::new();
+    let key = lab.key("ssh/used", &["-t", "ed25519"]);
+    lab.key("ssh/quiet", &["-t", "ed25519"]);
+    let keys = [lab.public("ssh/used"), lab.public("ssh/quiet")];
+    lab.write("root@web1.keys", keys.concat());
+    let session = |process: u32| {
+        format!(
+            "2026-12-20T01:00:00Z web1 sshd-session[{process}]: pam_unix(sshd:session): session \
+             opened for user root(uid=0) by root(uid=0)\n"
+        )
+    };
+    let used = login("2026-12-20T01:00:00Z", "web1", "root", &key);
+    let note = "1 login to root@web1 without the name of a key";
+    for (log, is_told) in [
+        ([&used[..], &session(7)].concat(), false),
+        ([&used[..], &session(7), &session(8)].concat(), true),
+    ] {
+        lab.write("log", log);
+        let run = lab.run(&["ssh", "-a", "root@web1.keys", "-l", "log"]);
+        assert_eq!(run.code, Some(0));
+        assert_eq!(run.stdout.contains(note), is_told, "{}", run.stdout);
+    }
+}
+
+#[test]
+fn a_log_without_any_login_proves_nothing() {
+    let lab = Lab::new();
+    lab.key("ssh/key", &["-t", "ed25519"]);
+    lab.key("ssh/spare", &["-t", "ed25519"]);
+    lab.write("root@web1.keys", lab.public("ssh/key"));
+    lab.write(
+        "log",
+        "2026-12-20T01:00:00Z web1 sshd[1]: error: something\n",
+    );
+    let run = lab.run(&["ssh", "-a", "root@web1.keys", "-l", "log"]);
+    assert_eq!(run.code, Some(1));
+    assert!(
+        run.stderr
+            .contains("the log of web1 has no login of any kind")
+    );
+    assert!(
+        has(&run, "unclear 2026-12-20 to 2026-12-20 root@web1"),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        has(&run, "unclear 2026-12-20 to 2026-12-20 nothing seen"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn what_only_the_server_can_judge_is_not_called_refused() {
+    let lab = Lab::new();
+    lab.key("ssh/key", &["-t", "ed25519"]);
+    let public = lab.public("ssh/key");
+    for (options, expected, code) in [
+        (
+            "permitopen=\"localhost:http\",permitopen=\"localhost/22\"",
+            "limited by permitopen",
+            0,
+        ),
+        ("tunnel=\"ANY\"", "root@web1", 0),
+        (
+            "permitopen=\"db:made-up\"",
+            "limited by permitopen, unclear: what permitopen says depends on the server",
+            1,
+        ),
+        (
+            "permitopen=\"db:made-up\",tunnel=\"x\"",
+            "permitopen, refused: wrong tunnel",
+            0,
+        ),
+    ] {
+        lab.write("root@web1.keys", format!("{options} {public}"));
+        let run = lab.run(&["ssh", "-a", "root@web1.keys"]);
+        assert_eq!(run.code, Some(code), "{options}");
+        assert!(has(&run, expected), "{}", run.stdout);
+        assert_eq!(
+            run.stdout.contains("refused"),
+            expected.contains("refused"),
+            "{options}"
+        );
+    }
+    let long = format!("from=\"{}\" {public}", "192.0.2.7,".repeat(900));
+    lab.write("root@web1.keys", long);
+    let run = lab.run(&["ssh", "-a", "root@web1.keys"]);
+    assert!(
+        has(&run, "unclear: the line is longer than some versions take"),
+        "{}",
+        run.stdout
     );
 }
 

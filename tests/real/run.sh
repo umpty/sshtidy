@@ -35,7 +35,7 @@ for image in "${images[@]}"; do
     while read -r key bits fingerprint; do
       found=$(jq -r --arg key "$key" --arg bits "$bits" '.keys[] | select(.path == $key) | "\(.fingerprint) \(.bits // $bits)"' "$report")
       [ "$found" = "$fingerprint $bits" ] || fail "$key is $fingerprint $bits, not $found"
-      [ "$key" != second-factor ] || continue
+      [ "$key" != second-factor ] && [ "$key" != quiet ] || continue
       logins=$(jq --arg key "$key" '[.keys[] | select(.path == $key).accounts[] | select(.listed) | .last_used.logins // 0] | add // -1' "$report")
       expected=0
       ! grep -qx "$key" "$lab/logins" || expected=1
@@ -44,15 +44,24 @@ for image in "${images[@]}"; do
     jq -e '[.keys[] | select(.path == "used-ed25519").accounts[].other_logins.count // 0] | add > 0
       or ([.keys[] | select(.path == "second-factor").accounts[].last_used.logins // 0] | add > 0)' \
       "$report" > /dev/null || fail "the second factor hid a login"
+    others=1
+    [ ! -e "$lab/pam" ] || others=2
+    counted=$(jq '[.logs[].other_logins] | add' "$report")
+    [ "$counted" = "$others" ] || fail "$others logins name no key, not $counted"
     jq -e --arg key "$(ssh-keygen -l -f "$lab/authority.pub" | cut -d ' ' -f 2)" \
       '[.elsewhere[] | select(.fingerprint == $key).accounts[].last_used.logins // 0] | add > 0' \
       "$report" > /dev/null || fail "the authority looks unused"
     [ "$(jq '.keys | length' "$report")" = "$(wc -l < "$lab/truth" | tr -d ' ')" ] || fail "the number of keys"
   done
+  [ ! -e "$lab/silent" ] || fail "the login on the quiet server did not work"
   [ ! -e "$lab/second" ] || fail "the login with a second factor did not work"
   report=$lab/cases.json
   (cd "$lab" && "$binary" cases --authorized "root@$name=cases.keys" --json) > "$report" 2> /dev/null || true
   while read -r key opened; do
+    if jq -e --arg key "$key" 'any(.keys[] | select(.path == $key).accounts[]; .unclear != null)' "$report" > /dev/null; then
+      echo "  $key opens the account: $opened, and sshtidy leaves it to the server"
+      continue
+    fi
     found=$(jq -r --arg key "$key" 'if [.keys[] | select(.path == $key).accounts[] | select(.refused == null)]
       | length > 0 then "yes" else "no" end' "$report")
     [ "$found" = "$opened" ] || fail "$key opens the account: $opened, not $found"

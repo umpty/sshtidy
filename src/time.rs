@@ -138,6 +138,13 @@ fn full(line: &[u8]) -> Option<(Written, &[u8])> {
     Some((Written::Full(Stamp { local, offset }), rest))
 }
 
+/// The place of a day in a year without February 29, which counts as March 1.
+pub fn place(month: i8, day: i8) -> i16 {
+    const BEFORE: [i16; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+    let index = usize::try_from(month - 1).unwrap_or(0).min(11);
+    BEFORE[index] + i16::from(day)
+}
+
 /// The latest year in which this day is not after `limit`.
 pub fn year(month: i8, day: i8, limit: Date) -> i16 {
     let limit = limit.saturating_add(ZONES.days());
