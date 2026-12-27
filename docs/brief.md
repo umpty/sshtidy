@@ -3,60 +3,96 @@
 | Field | Value |
 |---|---|
 | Size | tool |
-| Blueprint | |
+| Blueprint | [cli.md](https://github.com/umpty/handbook/blob/main/blueprints/cli.md) |
 | Stack | rust |
 | Owner | ssl |
 
 ## Problem
 
-What is hard, slow or impossible today, and for whom.
+A directory with SSH keys only grows. Which key still opens something, and what, is spread over the `authorized_keys` files and the logs of every server. So old and weak keys stay, because removing the wrong one locks somebody out.
 
 ## Users
 
-Who uses this, in what situation, and what they already know.
+People with a handful of keys and servers: administrators, developers, people with a server at home. They can copy a file from a server and know what a fingerprint is.
 
 ## Prior art
 
-The best existing tools for this problem. The free ones are used before writing this. A paid one may be judged from its manual and its reviews, and says so.
+Run on 2026-12-28 in a container with Debian 13, on made-up keys, a real sshd 10.0 and its log.
 
 | Tool | Used or read | Gets right | Gets wrong | We take |
 |---|---|---|---|---|
-| | | | | |
+| Keyward 1.2.0 (MIT) | Used | Lists the keys with type, size, passphrase and the hosts of the config. Finds short keys, open permissions and certificates that end | Says nothing about accounts or use. Grades a directory with one key without a passphrase as F. Does not follow `Include` | Listing passphrase and hosts next to each key |
+| ssh-key-audit 1.0.0 of int3erlud3 (MIT) | Used | Reads `authorized_keys` and the log of one server, and shows who came in with which key | Looks from one server, not from the keys that you have. Does not show a key that is listed and was never used. Does not say which days the log covers. Reports a login by a certificate as a key that is not present, while its authority is in the file | The states of a login |
+| sshkey-audit of chasebuilds (MIT) | Read | Compares many servers with a list of owners | Nothing about use | Nothing |
+| ssh-audit 3.9 (MIT) | Read | The algorithms of a server | Not about the keys of users | Nothing |
 
 ## What makes this one worth using
 
-The one or two things this project does clearly better than everything in the table. If there is nothing, the project is not ready to start.
+1. It starts from the keys that you have and says for each account that a key opens when it was last used, with the line of the log that proves it.
+2. It never calls a key unused. Without a login it names the days that the log covers, the logins that name no key, and the servers of which there is no log.
 
 ## Stack
 
-Why this stack, following [stack.md](https://github.com/umpty/handbook/blob/main/stack.md), and what was ruled out.
+Rust: one binary for people without a toolchain, that reads untrusted files at speed and starts at once ([stack.md](https://github.com/umpty/handbook/blob/main/stack.md), step 3). Python was ruled out because it needs an interpreter, Go because nothing here is about the network.
+
+The parts of the key formats that are needed are read by code of our own: the crates for it also read the private part, which this program has no use for.
 
 ## Scope
 
-What the first release does.
+- The keys in a directory: kind, size, passphrase, certificates, the hosts in the config that name them.
+- The accounts that each key opens, from `authorized_keys` files, also through a certificate.
+- The last login for each account, from logs, with the days that they cover.
+- Weak keys: DSA, RSA under 2048 bits, and private keys that other users can reach.
+- Keys that open an account and are not in the directory, and keys that the config names and that are gone.
+- Text, JSON, and an exit code for scripts.
 
 ## Non goals
 
-What it will not do.
+- Connecting to servers, or trying a key.
+- Removing, making or changing keys.
+- Agents, accounts at GitHub and the like, `known_hosts`, a screen.
 
 ## Updates
 
-How a user installs this and how they update it, from the table in [updates.md](https://github.com/umpty/handbook/blob/main/updates.md). What is stored, and how it migrates.
+One command installs and updates it on Linux and macOS, with the umpty installer or Homebrew. Nothing is stored between runs, so there is nothing to migrate.
 
 ## Budgets
 
 | Budget | Target | Measured by |
 |---|---|---|
-| | | |
+| Start, 99th percentile of 200 runs of `--version` | under 50 ms | `benches/budgets.rs` |
+| A log of 1 GB | under 5 s | `benches/budgets.rs` |
+| Resident memory for that log | under 50 MB | `benches/budgets.rs` |
 
 ## Entry points
 
-What takes input from outside and what each is defended against. An application or product keeps this in `docs/architecture.md`.
+| Input | Defended against |
+|---|---|
+| Arguments | Parsed into types first. A file without a clear owner is refused, because a wrong name would join the wrong log |
+| The directory | Links to directories are not followed. Pipes, devices and sockets are never opened. At most 10,000 files, 16 levels deep, and 1 MiB of each |
+| Private keys | Lengths are checked before use. The private part is stepped over and is in no message. A `.pub` file is believed only when the key itself hides which one it is, and the output says so |
+| The config | Read, never run and never handed to ssh. Includes and keys outside of the directory are named and not opened. `~/.ssh` means the directory that was given, so a copy is read as a copy |
+| `authorized_keys` | At most 16 MiB. The values of options are not shown, because a command can hold a secret |
+| Logs | Read as a stream, 64 KiB of each line and at most 100,000 servers and users. A login counts only when sshd stands where the name of the program belongs, so a user name made by a stranger is no login |
+| Names in all of these | Control characters, and those that change the direction of text or cannot be seen, are written out in text and in JSON |
+
+Out of scope: somebody who may write to the log of a server can make up a login, and a server can take keys from another source than the file that was given.
+
+## Choices
+
+- **Only the fingerprint joins.** Comments and file names are the same for different keys all the time.
+- **The exit code follows what is certain.** A key without a passphrase, or RSA under 3072 bits, is shown and does not fail a check.
+- **What was asked for and could not be read or compared fails the run.** That includes a login in a form that is not understood, and years that had to be guessed in a log whose days jump.
+- **A certificate for no name counts as one that opens.** Servers before OpenSSH 10.3 accept it, and a key that is wrongly shown as useful costs less than the reverse.
 
 ## Deviations
 
-From the blueprint, each with its reason.
+- **No Windows build**, and **no `--quiet`**. The reasons are in [CONTRIBUTING.md](../CONTRIBUTING.md#deviations).
 
 ## Done
 
-How we know the first release is good enough: concrete, checkable statements.
+- Kind, size, fingerprint and passphrase agree with `ssh-keygen` for every kind and format it makes, on Linux and macOS.
+- With real servers of several systems, every login is found and no other key gets one.
+- A log that starts yesterday, a second factor and a missing log each show that they prove nothing.
+- No output holds a part of a private key, also for files that are cut off or damaged.
+- Every option, exit code and message was tried by hand.
