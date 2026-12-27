@@ -2,11 +2,13 @@
 
 use std::io::{self, Write};
 
-use crate::audit::{Access, Coverage, Days, Key, Named, Report};
+use crate::audit::{Access, Coverage, Days, Key, Named, Report, Silence};
 use crate::text::{clean, count, json as escape, name};
 
 const GAP: &str = "  ";
 const INDENT: &str = "  ";
+/// How many stretches without a line are written out.
+const MOST_GAPS: usize = 10;
 
 /// Which columns say something.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,14 +146,18 @@ fn details(table: &mut Table, key: &Key) {
         hosts.dedup();
         table.detail(format!("config: {}", hosts.join(", ")));
     }
+    let mut told = Vec::new();
     for access in &key.accounts {
-        if let Some(others) = &access.other_logins {
+        let others = access.other_logins.as_ref();
+        let account = account(access);
+        if let Some(others) = others.filter(|others| others.is_later && !told.contains(&account)) {
             table.detail(format!(
                 "note: {} to {} without the name of a key, the last on {}",
                 count(others.count, "login"),
-                account(access),
+                account,
                 others.last
             ));
+            told.push(account);
         }
     }
 }
@@ -168,15 +174,34 @@ fn account(access: &Access) -> String {
 fn no_proof(key: &Key, has_logs: bool) -> String {
     match key.no_proof {
         _ if key.fingerprint.is_none() => "unknown".to_owned(),
-        None if has_logs => "no proof".to_owned(),
-        days => without(days),
+        None if has_logs => "unclear".to_owned(),
+        silence => without(silence),
     }
 }
 
-fn without(days: Option<Days>) -> String {
-    match days {
-        Some(Days { first, last }) => format!("no proof {first} to {last}"),
-        None => "no log".to_owned(),
+fn without(silence: Option<Silence>) -> String {
+    let Some(silence) = silence else {
+        return "no log".to_owned();
+    };
+    let Days { first, last } = silence.days;
+    let what = if silence.certain {
+        "no proof"
+    } else {
+        "unclear"
+    };
+    let logged = portion(silence.logged_days, silence.days);
+    if silence.logged_days < silence.days.count() {
+        format!("{what} on {logged} days, {first} to {last}")
+    } else {
+        format!("{what} {first} to {last}")
+    }
+}
+
+/// `6 of 12`, or only the number when it is all of them.
+fn portion(logged: usize, days: Days) -> String {
+    match days.count() {
+        all if all == logged => all.to_string(),
+        all => format!("{logged} of {all}"),
     }
 }
 
@@ -205,6 +230,14 @@ fn opens(access: &Access) -> String {
         text.push_str(", limited by ");
         text.push_str(&access.limits.join(" "));
     }
+    if !access.allows.is_empty() {
+        text.push_str(", allows ");
+        text.push_str(&access.allows.join(" "));
+    }
+    if let Some(reason) = &access.refused {
+        text.push_str(", refused: ");
+        text.push_str(reason);
+    }
     if let Some(until) = &access.until {
         text.push_str(", until ");
         text.push_str(until);
@@ -213,17 +246,25 @@ fn opens(access: &Access) -> String {
 }
 
 fn logs(logs: &[Coverage]) -> Table {
-    let mut table = Table::new(&["LOG OF", "FROM", "TO", "LOGINS WITH A KEY", "OTHER LOGINS"]);
+    let mut table = Table::new(&[
+        "LOG OF",
+        "FROM",
+        "TO",
+        "DAYS",
+        "LOGINS WITH A KEY",
+        "OTHER LOGINS",
+    ]);
     for log in logs {
         table.row([
             name(&log.host),
             log.days.first.to_string(),
             log.days.last.to_string(),
+            portion(log.logged_days, log.days),
             log.logins.to_string(),
             log.other_logins.to_string(),
         ]);
-        for Days { first, last } in &log.silent {
-            table.detail(format!("silent: {first} to {last}"));
+        if !log.silent.is_empty() {
+            table.detail(format!("no line: {}", silent(&log.silent)));
         }
         if log.year_guessed {
             table.detail(
@@ -233,6 +274,22 @@ fn logs(logs: &[Coverage]) -> Table {
         }
     }
     table
+}
+
+fn silent(gaps: &[Days]) -> String {
+    let shown = gaps.iter().take(MOST_GAPS).map(|gap| {
+        if gap.first == gap.last {
+            gap.first.to_string()
+        } else {
+            format!("{} to {}", gap.first, gap.last)
+        }
+    });
+    let mut text = shown.collect::<Vec<_>>().join(", ");
+    if gaps.len() > MOST_GAPS {
+        let more = gaps.len() - MOST_GAPS;
+        text = format!("{text} and {more} more times, which --json has");
+    }
+    text
 }
 
 enum Line {

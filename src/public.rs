@@ -10,6 +10,7 @@ use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STAN
 use jiff::Timestamp;
 use sha2::{Digest, Sha256};
 
+use crate::options::{Options, PERMITS, Refusal};
 use crate::wire::{Reader, bits, put};
 
 const LONGEST_KIND: usize = 64;
@@ -95,9 +96,13 @@ impl PublicKey {
 pub struct Certificate {
     pub id: String,
     pub principals: Vec<String>,
-    /// The last second in which it is valid. `None` is forever.
+    /// The first second in which it is valid.
+    pub after: Timestamp,
+    /// The first second in which it is not valid any more. `None` is forever.
     pub until: Option<Timestamp>,
     pub authority: Fingerprint,
+    /// What it lets the key do and what not, in the words of `authorized_keys`.
+    pub options: Options,
 }
 
 /// A public key, with a certificate when the text held one.
@@ -204,11 +209,14 @@ fn parse_certificate(kind: &str, mut reader: Reader<'_>) -> Option<Parsed> {
     while !names.is_empty() {
         principals.push(String::from_utf8_lossy(names.string()?).into_owned());
     }
-    let _from = reader.u64()?;
-    let until = reader.u64()?;
-    for _ in ["critical options", "extensions", "reserved"] {
-        reader.string()?;
-    }
+    let moment = |second: u64| {
+        let second = i64::try_from(second).ok()?;
+        Timestamp::from_second(second).ok()
+    };
+    let after = moment(reader.u64()?).unwrap_or(Timestamp::MAX);
+    let until = moment(reader.u64()?);
+    let options = certified_options(reader.string()?, reader.string()?)?;
+    let _reserved = reader.string()?;
     let authority = Fingerprint::of(reader.string()?);
     let _signature = reader.string()?;
     if role != CERTIFICATE_OF_A_USER || !reader.is_empty() {
@@ -219,23 +227,79 @@ fn parse_certificate(kind: &str, mut reader: Reader<'_>) -> Option<Parsed> {
         certificate: Some(Certificate {
             id,
             principals,
-            until: i64::try_from(until)
-                .ok()
-                .and_then(|second| Timestamp::from_second(second).ok()),
+            after,
+            until,
             authority,
+            options,
         }),
     })
 }
 
-/// Reads `<kind> <base64> [comment]`. The kind before the key has to be the one
+/// Reads the options of a certificate. A critical one that is not known makes
+/// sshd refuse it, and everything that is not permitted is forbidden.
+fn certified_options(critical: &[u8], extensions: &[u8]) -> Option<Options> {
+    let mut options = Options {
+        permits: [false; 5],
+        ..Options::default()
+    };
+    let mut critical = Reader(critical);
+    while !critical.is_empty() {
+        let (name, value) = (critical.string()?, critical.string()?);
+        match name {
+            b"force-command" => {
+                options.limits.push("force-command");
+                options.command = Some(Reader(value).string()?.to_vec());
+            }
+            b"source-address" => options.limits.push("source-address"),
+            b"verify-required" => options.limits.push("verify-required"),
+            _ => {
+                options.refused = Some(Refusal::unknown("unknown option of its certificate"));
+            }
+        }
+    }
+    let mut extensions = Reader(extensions);
+    while !extensions.is_empty() {
+        let (name, _value) = (extensions.string()?, extensions.string()?);
+        let name = String::from_utf8_lossy(name).to_ascii_lowercase();
+        options.is_touchless |= name == "no-touch-required";
+        let permit = name.strip_prefix("permit-");
+        if let Some(index) = PERMITS.iter().position(|known| Some(*known) == permit) {
+            options.permits[index] = true;
+        }
+    }
+    Some(options)
+}
+
+/// Whether sshd takes this word for this kind of key. Older versions also take
+/// a short name.
+fn is_name_of(word: &str, kind: &str) -> bool {
+    let short = match kind {
+        "ssh-rsa" => "rsa",
+        "ssh-dss" => "dsa",
+        "ssh-ed25519" => "ed25519",
+        "sk-ssh-ed25519@openssh.com" => "ed25519-sk",
+        _ => kind,
+    };
+    let certified = "-cert-v01@openssh.com";
+    let is_rsa = |word: &str, kind: &str| {
+        kind == "ssh-rsa" && matches!(word, "rsa-sha2-256" | "rsa-sha2-512")
+    };
+    let is_certified = match (word.strip_suffix(certified), kind.strip_suffix(certified)) {
+        (Some(word), Some(kind)) => is_rsa(word, kind),
+        _ => false,
+    };
+    word == kind || word.eq_ignore_ascii_case(short) || is_rsa(word, kind) || is_certified
+}
+
+/// Reads `<kind> <base64> [comment]`. The kind before the key has to fit the one
 /// inside of it, as sshd wants it.
 pub fn parse_line(line: &[u8]) -> Option<(Parsed, String)> {
     let line = line.trim_ascii();
     let (name, rest) = split(line)?;
-    let name = kind(name)?;
+    let name = std::str::from_utf8(name).ok()?;
     let (encoded, comment) = split(rest).unwrap_or((rest, b""));
     let blob = base64(encoded)?;
-    (Reader(&blob).string()? == name.as_bytes()).then_some(())?;
+    is_name_of(name, kind(Reader(&blob).string()?)?).then_some(())?;
     Some((
         parse_blob(&blob)?,
         String::from_utf8_lossy(comment).into_owned(),
@@ -263,6 +327,20 @@ pub(crate) mod tests {
             put(&mut blob, field);
         }
         format!("{kind} {}", STANDARD.encode(blob))
+    }
+
+    impl Certificate {
+        /// A certificate for nobody that never ends.
+        pub(crate) fn by(authority: Fingerprint) -> Self {
+            Self {
+                id: String::new(),
+                principals: Vec::new(),
+                after: Timestamp::UNIX_EPOCH,
+                until: None,
+                authority,
+                options: Options::default(),
+            }
+        }
     }
 
     pub(crate) fn ed25519(number: u8) -> String {
@@ -321,6 +399,18 @@ pub(crate) mod tests {
         ] {
             assert_eq!(title(&wrong), None, "{wrong}");
         }
+    }
+
+    #[test]
+    fn takes_the_other_names_of_a_kind() {
+        let rsa = line("ssh-rsa", &[&[3], &[1; 256]]);
+        for name in ["rsa-sha2-256", "rsa-sha2-512", "RSA"] {
+            assert!(title(&rsa.replacen("ssh-rsa", name, 1)).is_some(), "{name}");
+        }
+        assert_eq!(
+            title(&ed25519(1).replacen("ssh-ed25519", "rsa-sha2-512", 1)),
+            None
+        );
     }
 
     #[test]

@@ -41,22 +41,23 @@ sshtidy ~/.ssh --authorized deploy@web1.keys --log web1=web1.log
 With the files of two servers:
 
 ```
-KEY         TYPE      PASSPHRASE  LAST USED                          OPENS
-backup      ed25519   no          2026-12-27, web2.log line 13       root@web2, limited by command restrict
-id_ed25519  ed25519   yes         2026-12-27, web1.log line 26       deploy@web1
-                                  no proof 2026-11-01 to 2026-12-27  root@web2
+KEY         TYPE      PASSPHRASE  LAST USED                                            OPENS
+backup      ed25519   no          2026-12-27, web2.log line 55                         root@web2, limited by command restrict
+id_ed25519  ed25519   yes         2026-12-27, web1.log line 120                        deploy@web1
+                                  no proof on 55 of 57 days, 2026-11-01 to 2026-12-27  root@web2
   config: web1 web2
-id_rsa_old  rsa 1024  no          no proof 2026-09-01 to 2026-12-27  deploy@web1
+id_rsa_old  rsa 1024  no          no proof 2026-09-01 to 2026-12-27                    deploy@web1
   weak: RSA under 2048 bits, replace it
-spare       ed25519   yes         no proof 2026-11-01 to 2026-12-27  nothing seen
+spare       ed25519   yes         no proof on 55 of 57 days, 2026-11-01 to 2026-12-27  nothing seen
 
 KEY NOT HERE                                        TYPE     LAST USED                     OPENS
-SHA256:rHYzEDH1p0I3/+3sZjispRl/3+oCtLJsdWMUAi0Zuqs  ed25519  2026-12-02, web1.log line 20  deploy@web1
+SHA256:+9w86gxvEGDNAacvJF+DMta+Jhp7rZkTwlxnubC1h2I  ed25519  2026-12-02, web1.log line 94  deploy@web1
   comment: alex@tablet
 
-LOG OF  FROM        TO          LOGINS WITH A KEY  OTHER LOGINS
-web1    2026-09-01  2026-12-27  2                  0
-web2    2026-11-01  2026-12-27  1                  0
+LOG OF  FROM        TO          DAYS      LOGINS WITH A KEY  OTHER LOGINS
+web1    2026-09-01  2026-12-27  118       2                  0
+web2    2026-11-01  2026-12-27  55 of 57  1                  0
+  no line: 2026-11-20 to 2026-11-21
 ```
 
 More examples:
@@ -72,12 +73,17 @@ sshtidy ~/.ssh --json
 
 ### What the answers mean
 
-- **A date** is the last login with that key, and the line of the log that shows it.
-- **no proof** means that no login with the key is in the log, which covers the days that are named. It does not mean that the key is unused: logs are thrown away, and a key can have opened something else.
+- **A date** is the last login with that key, and the line of the log that shows it. A login with a certificate also counts for the key that signed it.
+- **no proof** means that no login with the key is in the log. It names the days from the first line to the last, and how many of them have a line at all. It does not mean that the key is unused: logs are thrown away, and a key can have opened something else.
+- **unclear** is the same for a log in which something could not be read or understood. A message says what, and the exit code is 1.
 - **no log** means that no log of that server was given.
 - **not in its file** means that the key opened the account once and is not in the `authorized_keys` file that you gave.
+- **limited by** and **allows** name the options of the line and of the certificate. A key that is on several lines has a row for each that differs, because sshd tries the next line when one refuses.
+- **refused** means that the file has the key and sshd does not take it: the line or the certificate has expired, or has an option that OpenSSH does not know.
 
-A server that asks for a second factor often logs only that, and not the key. sshtidy then says how many logins to the account name no key. A server can also take keys from another place than `authorized_keys`, and anybody who may write to its log can make up a login.
+A server that asks for a second factor often logs only that, and not the key. sshtidy then says how many logins to the account name no key, when they are later than the last one with the key. A server can also take keys from another place than `authorized_keys`, and anybody who may write to its log can make up a login.
+
+A log is joined with an account by the name of the server. When the log has only `web1`, and the accounts are on `web1.prod.example` and `web1.dev.example`, sshtidy joins nothing and asks for `--log web1.prod.example=FILE`. Two servers that both call themselves `web1` in their logs look like one: give such logs a name too.
 
 ### What it does with your keys
 

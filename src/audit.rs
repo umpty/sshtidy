@@ -4,12 +4,15 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+use jiff::Timestamp;
 use jiff::civil::Date;
 use serde::Serialize;
 
-use crate::authorized::{Authorized, Entry};
+use crate::access::{Listed, Used, Way};
+use crate::authorized::Authorized;
 use crate::config::Target;
 use crate::directory::{Directory, Holds, LocalKey, Remark, beside};
+use crate::hosts;
 use crate::log::{Last, Server};
 use crate::private::Format;
 use crate::public::{Certificate, Fingerprint, PublicKey};
@@ -19,8 +22,6 @@ use crate::time::{gaps, utc_day};
 const SHORTEST_RSA: u32 = 2048;
 const GOOD_RSA: u32 = 3072;
 const FOR_OTHERS: u32 = 0o077;
-/// Days without any line that are worth to tell.
-const LONG_SILENCE: i32 = 7;
 
 /// An `authorized_keys` file and the account that it belongs to.
 #[derive(Debug)]
@@ -37,6 +38,17 @@ pub struct Logged {
     pub file: PathBuf,
     pub server: Server,
     pub is_year_guessed: bool,
+    /// Whether the file has something that could be a login and is not
+    /// understood.
+    pub is_unclear: bool,
+}
+
+/// The logs, and those that could not be read.
+#[derive(Debug, Default)]
+pub struct Logs {
+    pub read: Vec<Logged>,
+    /// The server of each, when it was given.
+    pub unread: Vec<Option<String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -68,7 +80,7 @@ pub struct Key {
     pub passphrase: Option<bool>,
     pub accounts: Vec<Access>,
     /// The days that every log covers, for a key without a login.
-    pub no_proof: Option<Days>,
+    pub no_proof: Option<Silence>,
     pub certificates: Vec<Signed>,
     pub config: Vec<Named>,
     pub findings: Vec<Finding>,
@@ -84,14 +96,18 @@ pub struct Access {
     pub file: Option<String>,
     pub line: Option<u64>,
     pub limits: Vec<&'static str>,
+    /// What a line that restricts the key gives back.
+    pub allows: Vec<&'static str>,
     pub until: Option<String>,
+    /// Why sshd refuses the key, although the file has it.
+    pub refused: Option<String>,
     /// Whether it is a certificate that opens the account.
     pub by_certificate: bool,
     /// Whether the key signs the certificates that open the account.
     pub is_authority: bool,
     pub last_used: Option<Proof>,
     /// The days in which no login was found.
-    pub no_proof: Option<Days>,
+    pub no_proof: Option<Silence>,
     /// Logins to this account that name no key, such as those with a password.
     pub other_logins: Option<OtherLogins>,
 }
@@ -109,12 +125,40 @@ pub struct Proof {
 pub struct OtherLogins {
     pub count: u64,
     pub last: String,
+    /// Whether the last one came after the last login with the key.
+    #[serde(skip)]
+    pub is_later: bool,
+}
+
+/// The days in which the logs show no login.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Silence {
+    #[serde(flatten)]
+    pub days: Days,
+    /// The days in between of which the log has a line.
+    pub logged_days: usize,
+    /// Whether everything that could show a login was read and understood.
+    pub certain: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Days {
     pub first: Date,
     pub last: Date,
+}
+
+impl Days {
+    fn of(days: &BTreeSet<Date>) -> Option<Self> {
+        Some(Self {
+            first: *days.first()?,
+            last: *days.last()?,
+        })
+    }
+
+    pub fn count(self) -> usize {
+        let after = (self.last - self.first).get_days();
+        usize::try_from(after).unwrap_or(0) + 1
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -125,7 +169,8 @@ pub struct Coverage {
     /// Logins that name their key.
     pub logins: u64,
     pub other_logins: u64,
-    /// A week or more without any line.
+    pub logged_days: usize,
+    /// The days without any line.
     pub silent: Vec<Days>,
     /// Whether the log has no years, and the date of the file gave them.
     pub year_guessed: bool,
@@ -184,10 +229,17 @@ impl Report {
 pub fn audit(
     directory: Directory,
     accounts: &[Account],
-    logs: &[Logged],
+    mut logs: Logs,
+    now: Timestamp,
     mut remarks: Vec<Remark>,
 ) -> Report {
-    let evidence = Evidence { accounts, logs };
+    remarks.extend(hosts::join(accounts, &mut logs));
+    let evidence = Evidence {
+        accounts,
+        logs: &logs.read,
+        unread: &logs.unread,
+        now,
+    };
     let (missing, mut unseen) = missing(&directory);
     let mut keys: Vec<Key> = Vec::new();
     for local in &directory.keys {
@@ -206,6 +258,7 @@ pub fn audit(
         .filter_map(|local| Some(local.key.as_ref()?.fingerprint))
         .collect();
     let elsewhere = evidence.elsewhere(&known);
+    unseen.extend(evidence.without_log());
     let logs = evidence.coverage();
     for log in &logs {
         if log.logins + log.other_logins == 0 {
@@ -213,6 +266,18 @@ pub fn audit(
             unseen.push(Remark::note(format!(
                 "the log of {host} has no login of any kind, so it may not record them"
             )));
+        }
+    }
+    for certificate in directory.keys.iter().flat_map(|key| &key.certificates) {
+        if certificate
+            .options
+            .refused
+            .as_ref()
+            .is_some_and(|refusal| refusal.is_unknown)
+        {
+            let id = text::name(&certificate.id);
+            let text = format!("cannot read every option of the certificate {id}");
+            remarks.push(Remark::failure(text));
         }
     }
     remarks.splice(0..0, directory.remarks);
@@ -238,6 +303,8 @@ fn same_key(one: &Key, other: &Key) -> bool {
 struct Evidence<'a> {
     accounts: &'a [Account],
     logs: &'a [Logged],
+    unread: &'a [Option<String>],
+    now: Timestamp,
 }
 
 impl Evidence<'_> {
@@ -248,12 +315,17 @@ impl Evidence<'_> {
             has_passphrase,
             format,
             mode,
+            is_open_by_list,
         } = local.holds
         {
             passphrase = Some(has_passphrase);
             if mode & FOR_OTHERS != 0 {
                 let text = format!("other users can reach it, its mode is {mode:o} and not 600");
                 findings.push(Finding::weak("open-permissions", text));
+            }
+            if is_open_by_list {
+                let text = "other users can reach it through its access control list";
+                findings.push(Finding::weak("open-list", text));
             }
             if format == Format::Putty {
                 findings.push(Finding::note("putty", "only PuTTY reads this format"));
@@ -289,7 +361,7 @@ impl Evidence<'_> {
         key.title = public.title();
         key.fingerprint = Some(public.fingerprint.to_string());
         key.findings.extend(strength(public));
-        key.accounts = self.accesses(public.fingerprint, certificates);
+        key.accounts = self.accesses(public, certificates);
         if key.accounts.is_empty() {
             key.no_proof = self.covered_by_all();
         }
@@ -313,135 +385,158 @@ impl Evidence<'_> {
             }
         }
         for last in self.logs.iter().flat_map(|log| sorted(&log.server.logins)) {
-            if seen.insert(last.login.key) {
-                keys.push(Key {
-                    title: last.login.title.clone(),
-                    fingerprint: Some(last.login.key.to_string()),
-                    accounts: self.accesses(last.login.key, &[]),
-                    ..Key::default()
-                });
+            let login = &last.login;
+            let signer = login.authority.map(|key| (key, &login.authority_title));
+            for (fingerprint, title) in [(login.key, &login.title)].into_iter().chain(signer) {
+                if seen.insert(fingerprint) {
+                    keys.push(Key {
+                        title: title.clone(),
+                        fingerprint: Some(fingerprint.to_string()),
+                        accounts: self.accesses_by_log(fingerprint, &self.logins(fingerprint)),
+                        ..Key::default()
+                    });
+                }
             }
         }
         keys
     }
 
     /// The accounts that a key opens or opened, by the files and by the logs.
-    fn accesses(&self, key: Fingerprint, certificates: &[Certificate]) -> Vec<Access> {
-        let mut logins = self.logins(key);
+    fn accesses(&self, key: &PublicKey, certificates: &[Certificate]) -> Vec<Access> {
+        let mut logins = self.logins(key.fingerprint);
         let mut accesses: Vec<Access> = Vec::new();
+        let mut proven = BTreeSet::new();
         for account in self.accounts {
-            let mut seen: Vec<bool> = vec![false; logins.len()];
+            let mut rows: Vec<Access> = Vec::new();
             for entry in &account.authorized.entries {
-                let Some(access) = listed(account, entry, key, certificates, &logins) else {
-                    continue;
+                let listed = Listed {
+                    account,
+                    entry,
+                    key,
+                    now: self.now,
                 };
-                let signer = access.by_certificate.then_some(entry.key.fingerprint);
-                let mut is_used = false;
-                for (index, login) in logins.iter().enumerate() {
-                    let is_same_way = login.authority == signer && !access.is_authority;
-                    if login.is_to(account) && is_same_way {
-                        is_used = true;
-                        if !seen[index] {
-                            seen[index] = true;
-                            accesses.push(Access {
-                                last_used: Some(login.proof.clone()),
-                                ..access.clone()
-                            });
-                        }
+                for (way, access) in listed.ways(certificates, &logins) {
+                    let same =
+                        |login: &(usize, &Used)| login.1.way == way && login.1.is_to(account);
+                    let used: Vec<_> = logins.iter().enumerate().filter(same).collect();
+                    proven.extend(used.iter().map(|(index, _)| *index));
+                    let proof = Used::last(used.into_iter().map(|(_, login)| login));
+                    let access = self.with_proof(access, proof.as_ref());
+                    if !rows.iter().any(|row| row.is_same_as(&access)) {
+                        rows.push(access);
                     }
                 }
-                let is_there = |other: &Access| {
-                    other.host == access.host
-                        && other.is_authority == access.is_authority
-                        && other.user == access.user
-                };
-                if !is_used && !accesses.iter().any(is_there) {
-                    accesses.push(Access {
-                        no_proof: self.covered(&account.host),
-                        other_logins: self.others(account),
-                        ..access
-                    });
-                }
             }
-            let mut index = 0;
-            logins.retain(|_| {
-                index += 1;
-                !seen[index - 1]
-            });
+            accesses.extend(rows);
         }
-        accesses.extend(logins.into_iter().map(|login| {
-            let has_file = self.accounts.iter().any(|account| login.is_to(account));
-            Access {
-                listed: (has_file && login.authority.is_none()).then_some(false),
-                by_certificate: login.authority.is_some(),
-                last_used: Some(login.proof),
-                ..Access::new(login.user, login.host)
-            }
-        }));
+        let mut index = 0;
+        logins.retain(|_| {
+            index += 1;
+            !proven.contains(&(index - 1))
+        });
+        accesses.extend(self.accesses_by_log(key.fingerprint, &logins));
         accesses
     }
 
-    /// The last login with a key to each account.
+    /// The accounts that only a log shows.
+    fn accesses_by_log(&self, key: Fingerprint, logins: &[Used]) -> Vec<Access> {
+        let mut accesses: Vec<Access> = Vec::new();
+        for login in logins {
+            let is_authority = login.way == Way::Signs;
+            let is_there = |access: &Access| {
+                is_authority
+                    && access.is_authority
+                    && (&access.user, &access.host) == (&login.user, &login.host)
+            };
+            if accesses.iter().any(is_there) {
+                continue;
+            }
+            let same = logins.iter().filter(|other| {
+                (other.way, &other.user, &other.host) == (login.way, &login.user, &login.host)
+            });
+            let has_file = self.accounts.iter().any(|account| login.is_to(account));
+            let access = Access {
+                listed: (has_file && login.way == Way::Key).then_some(false),
+                by_certificate: matches!(login.way, Way::Certificate(signer) if signer != key),
+                is_authority,
+                ..Access::new(login.user.clone(), login.host.clone())
+            };
+            accesses.push(self.with_proof(access, Used::last(same).as_ref()));
+        }
+        accesses
+    }
+
+    fn with_proof(&self, access: Access, login: Option<&Used>) -> Access {
+        Access {
+            no_proof: match login {
+                Some(_) => None,
+                None => self.silence(&access.host),
+            },
+            other_logins: self.others(&access.user, &access.host, login),
+            last_used: login.map(|login| login.proof.clone()),
+            ..access
+        }
+    }
+
+    /// The last login with a key to each account, by each way to use it.
     fn logins(&self, key: Fingerprint) -> Vec<Used> {
-        let mut logins: Vec<(Used, &Last)> = Vec::new();
+        let mut logins: Vec<Used> = Vec::new();
         for log in self.logs {
-            for last in sorted(&log.server.logins).filter(|last| last.login.key == key) {
-                let used = Used {
-                    user: last.login.user.clone(),
-                    host: log.server.name.clone(),
-                    authority: last.login.authority,
-                    proof: Proof {
-                        time: last.at.to_string(),
-                        logins: last.count,
-                        from: last.login.from.clone(),
-                        log: raw(&log.file),
-                        line: last.line,
-                    },
-                };
-                let known = logins.iter_mut().find(|(other, _)| {
-                    (&other.user, other.authority) == (&used.user, used.authority)
-                        && same_host(&other.host, &used.host)
+            for last in sorted(&log.server.logins) {
+                let login = &last.login;
+                let as_key = (login.key == key).then_some(match login.authority {
+                    Some(signer) => Way::Certificate(signer),
+                    None => Way::Key,
                 });
-                match known {
-                    Some((other, before)) => {
-                        let logins = other.proof.logins + used.proof.logins;
-                        if last.at.universal() > before.at.universal() {
-                            (*other, *before) = (used, last);
+                let as_authority = (login.authority == Some(key)).then_some(Way::Signs);
+                for way in as_key.into_iter().chain(as_authority) {
+                    let used = Used {
+                        user: login.user.clone(),
+                        host: log.server.name.clone(),
+                        way,
+                        at: last.at.universal(),
+                        proof: Proof {
+                            time: last.at.to_string(),
+                            logins: last.count,
+                            from: login.from.clone(),
+                            log: raw(&log.file),
+                            line: last.line,
+                        },
+                    };
+                    let known = logins.iter_mut().find(|other| {
+                        (&other.user, &other.host, other.way) == (&used.user, &used.host, way)
+                    });
+                    match known {
+                        Some(other) => {
+                            let both = Used::last([&*other, &used].into_iter());
+                            *other = both.unwrap_or(used);
                         }
-                        other.proof.logins = logins;
+                        None => logins.push(used),
                     }
-                    None => logins.push((used, last)),
                 }
             }
         }
-        logins.into_iter().map(|(used, _)| used).collect()
+        logins
     }
 
-    fn others(&self, account: &Account) -> Option<OtherLogins> {
-        let logs = self
-            .logs
-            .iter()
-            .filter(|log| same_host(&log.server.name, &account.host));
-        let others = logs
-            .flat_map(|log| &log.server.others)
-            .filter(|(user, _)| account.user == **user);
+    fn others(&self, user: &str, host: &str, login: Option<&Used>) -> Option<OtherLogins> {
+        let logs = self.logs.iter().filter(|log| log.server.name == host);
+        let others = logs.filter_map(|log| log.server.others.get(user));
         let (mut count, mut last) = (0, None);
-        for (_, other) in others {
+        for other in others {
             count += other.count;
-            last = last.max(Some(other.at.local.date()));
+            last = last.max(Some(other.at.universal()));
         }
         last.map(|last| OtherLogins {
             count,
-            last: last.to_string(),
+            last: last.date().to_string(),
+            is_later: login.is_none_or(|login| login.at <= last),
         })
     }
 
-    /// The days of the logs of one server.
+    /// The days of the logs of one server. A log without sshd tells nothing.
     fn days(&self, host: &str) -> BTreeSet<Date> {
-        let logs = self
-            .logs
-            .iter()
-            .filter(|log| same_host(&log.server.name, host));
+        let logs = self.logs.iter().filter(|log| log.server.name == host);
         let logs: Vec<_> = logs.collect();
         if !logs.iter().any(|log| log.server.has_sshd) {
             return BTreeSet::new();
@@ -452,32 +547,61 @@ impl Evidence<'_> {
             .collect()
     }
 
-    fn covered(&self, host: &str) -> Option<Days> {
+    /// Whether everything about the logins to a server was understood.
+    fn is_certain(&self, host: &str) -> bool {
+        let is_unread = |unread: &Option<String>| unread.as_ref().is_none_or(|name| name == host);
+        let mut logs = self.logs.iter().filter(|log| log.server.name == host);
+        !self.unread.iter().any(is_unread) && !logs.any(|log| log.is_unclear)
+    }
+
+    fn silence(&self, host: &str) -> Option<Silence> {
         let days = self.days(host);
-        Some(Days {
-            first: *days.first()?,
-            last: *days.last()?,
+        Some(Silence {
+            days: Days::of(&days)?,
+            logged_days: days.len(),
+            certain: self.is_certain(host),
         })
     }
 
     /// The days that the logs of every server cover.
-    fn covered_by_all(&self) -> Option<Days> {
-        let all = self
-            .logs
-            .iter()
-            .filter_map(|log| self.covered(&log.server.name));
-        let shared = all.reduce(|one, other| Days {
-            first: one.first.max(other.first),
-            last: one.last.min(other.last),
-        });
-        shared.filter(|days| days.first <= days.last)
+    fn covered_by_all(&self) -> Option<Silence> {
+        let hosts: BTreeSet<&str> = self.logs.iter().map(|log| &*log.server.name).collect();
+        let all = hosts.iter().map(|host| self.days(host));
+        let shared = all
+            .filter(|days| !days.is_empty())
+            .reduce(|one, other| &one & &other)?;
+        Some(Silence {
+            days: Days::of(&shared)?,
+            logged_days: shared.len(),
+            certain: self.unread.is_empty() && !self.logs.iter().any(|log| log.is_unclear),
+        })
+    }
+
+    /// The servers of which nothing is known, when there are logs of others.
+    fn without_log(&self) -> Vec<Remark> {
+        let mut hosts: Vec<&str> = Vec::new();
+        for account in self.accounts {
+            if !hosts.contains(&&*account.host) && self.days(&account.host).is_empty() {
+                hosts.push(&account.host);
+            }
+        }
+        if self.logs.is_empty() && self.unread.is_empty() {
+            return Vec::new();
+        }
+        let tell = |host: &str| {
+            let host = text::name(host);
+            Remark::note(format!(
+                "there is no log of sshd on {host}, so nothing is known of its logins"
+            ))
+        };
+        hosts.into_iter().map(tell).collect()
     }
 
     fn coverage(&self) -> Vec<Coverage> {
         let mut hosts: Vec<&str> = Vec::new();
         for log in self.logs {
             let name = log.server.name.as_str();
-            if !hosts.iter().any(|host| host.eq_ignore_ascii_case(name)) {
+            if !hosts.contains(&name) {
                 hosts.push(name);
             }
         }
@@ -485,7 +609,7 @@ impl Evidence<'_> {
             let logs: Vec<_> = self
                 .logs
                 .iter()
-                .filter(|log| log.server.name.eq_ignore_ascii_case(host))
+                .filter(|log| log.server.name == host)
                 .collect();
             let days: BTreeSet<Date> = logs
                 .iter()
@@ -495,13 +619,11 @@ impl Evidence<'_> {
             if !logs.iter().any(|log| log.server.has_sshd) {
                 return None;
             }
-            let silent = gaps(days.iter(), LONG_SILENCE).into_iter();
+            let silent = gaps(days.iter()).into_iter();
             Some(Coverage {
                 host: host.to_owned(),
-                days: Days {
-                    first: *days.first()?,
-                    last: *days.last()?,
-                },
+                days: Days::of(&days)?,
+                logged_days: days.len(),
                 logins: logs
                     .iter()
                     .flat_map(|log| &log.server.logins)
@@ -520,21 +642,8 @@ impl Evidence<'_> {
     }
 }
 
-struct Used {
-    user: String,
-    host: String,
-    authority: Option<Fingerprint>,
-    proof: Proof,
-}
-
-impl Used {
-    fn is_to(&self, account: &Account) -> bool {
-        same_host(&self.host, &account.host) && account.user == self.user
-    }
-}
-
 impl Access {
-    fn new(user: String, host: String) -> Self {
+    pub(crate) fn new(user: String, host: String) -> Self {
         Self {
             user,
             host,
@@ -542,7 +651,9 @@ impl Access {
             file: None,
             line: None,
             limits: Vec::new(),
+            allows: Vec::new(),
             until: None,
+            refused: None,
             by_certificate: false,
             is_authority: false,
             last_used: None,
@@ -550,48 +661,14 @@ impl Access {
             other_logins: None,
         }
     }
-}
 
-/// How a line of `authorized_keys` lets a key in, if it does: by the key itself,
-/// by a certificate that is here, or by one that a login shows.
-fn listed(
-    account: &Account,
-    entry: &Entry,
-    key: Fingerprint,
-    certificates: &[Certificate],
-    logins: &[Used],
-) -> Option<Access> {
-    let is_same = entry.key.fingerprint == key;
-    let signer = Some(entry.key.fingerprint);
-    let mut until = entry.until.clone();
-    let by_certificate = match &entry.authority {
-        None => false,
-        Some(_) if is_same => false,
-        Some(authority) => {
-            let certificate = certificates.iter().find(|certificate| {
-                Some(certificate.authority) == signer
-                    && authority.accepts(certificate, &account.user)
-            });
-            if let Some(end) = certificate.and_then(|certificate| certificate.until) {
-                let end = day(end);
-                until = Some(until.map_or(end.clone(), |until| until.min(end)));
-            }
-            certificate.is_some()
-                || logins
-                    .iter()
-                    .any(|login| login.authority == signer && login.is_to(account))
-        }
-    };
-    (is_same || by_certificate).then(|| Access {
-        listed: Some(true),
-        file: Some(raw(&account.file)),
-        line: Some(entry.line),
-        limits: entry.limits.clone(),
-        until,
-        by_certificate,
-        is_authority: is_same && entry.authority.is_some(),
-        ..Access::new(account.user.clone(), account.host.clone())
-    })
+    /// Whether two lines of one account say the same.
+    fn is_same_as(&self, other: &Self) -> bool {
+        (&self.limits, &self.allows, &self.until, &self.refused)
+            == (&other.limits, &other.allows, &other.until, &other.refused)
+            && self.by_certificate == other.by_certificate
+            && self.is_authority == other.is_authority
+    }
 }
 
 fn strength(key: &PublicKey) -> Option<Finding> {
@@ -611,18 +688,6 @@ fn strength(key: &PublicKey) -> Option<Finding> {
     }
 }
 
-/// `web1` and `web1.example.com` are the same server, and two full names are
-/// only the same when they are equal.
-fn same_host(one: &str, other: &str) -> bool {
-    let is_short = |name: &str, full: &str| {
-        let label = full.split('.').next().unwrap_or_default();
-        !name.contains('.')
-            && full.parse::<std::net::IpAddr>().is_err()
-            && label.eq_ignore_ascii_case(name)
-    };
-    one.eq_ignore_ascii_case(other) || is_short(one, other) || is_short(other, one)
-}
-
 /// Logins in the order of their lines.
 fn sorted(logins: &[Last]) -> impl Iterator<Item = &Last> {
     let mut logins: Vec<_> = logins.iter().collect();
@@ -639,11 +704,11 @@ fn signed(certificate: &Certificate) -> Signed {
     }
 }
 
-fn day(time: jiff::Timestamp) -> String {
+pub(crate) fn day(time: Timestamp) -> String {
     utc_day(time).to_string()
 }
 
-fn raw(path: &std::path::Path) -> String {
+pub(crate) fn raw(path: &std::path::Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
@@ -708,23 +773,4 @@ fn missing(directory: &Directory) -> (Vec<Named>, Vec<Remark>) {
         remarks.push(Remark::failure(text.to_owned()));
     }
     (missing, remarks)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_short_name_is_the_first_part_of_a_full_one() {
-        for (one, other, expected) in [
-            ("web1", "WEB1", true),
-            ("web1", "web1.example.com", true),
-            ("web1.example.com", "web1", true),
-            ("web1.example.com", "web1.example.org", false),
-            ("web1", "web10.example.com", false),
-            ("10", "10.0.0.1", false),
-        ] {
-            assert_eq!(same_host(one, other), expected, "{one} {other}");
-        }
-    }
 }

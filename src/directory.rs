@@ -3,9 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use crate::acl;
 use crate::config::{self, Config};
 use crate::input;
 use crate::private::{self, Format};
@@ -65,6 +66,8 @@ pub enum Holds {
         has_passphrase: bool,
         format: Format,
         mode: u32,
+        /// Whether an access control list lets others in.
+        is_open_by_list: bool,
     },
     PublicOnly,
 }
@@ -92,10 +95,16 @@ pub struct Directory {
     pub remarks: Vec<Remark>,
 }
 
+/// Who can reach a file.
+struct Access {
+    mode: u32,
+    is_open_by_list: bool,
+}
+
 #[derive(Default)]
 struct Found {
     files: BTreeSet<PathBuf>,
-    private: Vec<(PathBuf, private::Private, u32)>,
+    private: Vec<(PathBuf, private::Private, Access)>,
     public: BTreeMap<PathBuf, (Parsed, String)>,
     remarks: Vec<Remark>,
 }
@@ -135,7 +144,7 @@ impl Found {
                 }
             };
             if metadata.is_file() {
-                self.file(&full, &path, metadata.permissions().mode());
+                self.file(&full, &path, &metadata);
                 self.files.insert(path);
                 if self.files.len() == MOST_FILES {
                     let many = count(MOST_FILES as u64, "file");
@@ -167,18 +176,33 @@ impl Found {
         }
     }
 
-    fn file(&mut self, full: &Path, path: &Path, mode: u32) {
+    fn file(&mut self, full: &Path, path: &Path, metadata: &fs::Metadata) {
         use std::io::Read;
         let mut content = Vec::new();
-        let read =
-            input::open(full).and_then(|file| file.take(LARGEST_KEY).read_to_end(&mut content));
-        if let Err(error) = read {
-            self.remarks.push(Remark::unread(full, &error));
-            return;
-        }
+        let read = input::open(full).and_then(|file| {
+            (&file).take(LARGEST_KEY).read_to_end(&mut content)?;
+            Ok(file)
+        });
+        let file = match read {
+            Ok(file) => file,
+            Err(error) => {
+                self.remarks.push(Remark::unread(full, &error));
+                return;
+            }
+        };
         match private::parse(&content) {
             Some(Ok(key)) => {
-                self.private.push((path.to_owned(), key, mode & 0o777));
+                let is_open_by_list = acl::is_open(&file, metadata.uid());
+                if let Err(error) = &is_open_by_list {
+                    let (path, reason) = (text::path(full), reason(error));
+                    let text = format!("cannot tell who can reach {path}: {reason}");
+                    self.remarks.push(Remark::failure(text));
+                }
+                let access = Access {
+                    mode: metadata.permissions().mode() & 0o777,
+                    is_open_by_list: is_open_by_list.unwrap_or(false),
+                };
+                self.private.push((path.to_owned(), key, access));
                 return;
             }
             Some(Err(wrong)) => {
@@ -201,7 +225,7 @@ impl Found {
     /// Puts the files together that belong to one key.
     fn pair(mut self, root: &Path, config: Config) -> Directory {
         let mut keys = Vec::new();
-        for (path, private, mode) in self.private {
+        for (path, private, access) in self.private {
             let public = self.public.get(&beside(&path));
             let public = public.filter(|(public, _)| public.certificate.is_none());
             let told = public.map(|(public, _)| &public.key);
@@ -221,7 +245,8 @@ impl Found {
                 holds: Holds::Private {
                     has_passphrase: private.has_passphrase,
                     format: private.format,
-                    mode,
+                    mode: access.mode,
+                    is_open_by_list: access.is_open_by_list,
                 },
                 is_told_by_pub: own.is_none() && told.is_some(),
                 has_other_pub,

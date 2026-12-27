@@ -61,17 +61,18 @@ fn joins_keys_accounts_and_logs() {
         "auth.log",
     ];
     let run = lab.run(&[&["ssh"], &arguments[..]].concat());
-    assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""));
+    let note = "sshtidy: there is no log of sshd on web2, so nothing is known of its logins\n";
+    assert_eq!((run.code, run.stderr.as_str()), (Some(0), note));
     for row in [
         "used ed25519 no 2026-12-20, auth.log line 2 deploy@web1",
         "no log root@web2",
         "2026-12-21, auth.log line 3 root@web1",
-        "idle ed25519 no no proof 2026-09-01 to 2026-12-28 deploy@web1, limited by command no-pty",
+        "idle ed25519 no no proof on 5 of 119 days, 2026-09-01 to 2026-12-28 deploy@web1, limited by command no-pty",
         "note: 1 login to deploy@web1 without the name of a key, the last on 2026-12-28",
-        "spare ed25519 no no proof 2026-09-01 to 2026-12-28 nothing seen",
+        "spare ed25519 no no proof on 5 of 119 days, 2026-09-01 to 2026-12-28 nothing seen",
         &format!("{stranger} ed25519 2026-12-22, auth.log line 4 deploy@web1"),
-        "web1 2026-09-01 2026-12-28 3 1",
-        "silent: 2026-09-02 to 2026-12-19",
+        "web1 2026-09-01 2026-12-28 5 of 119 3 1",
+        "no line: 2026-09-02 to 2026-12-19, 2026-12-23 to 2026-12-27",
     ] {
         assert!(has(&run.stdout, row), "{row}\n{}", run.stdout);
     }
@@ -121,7 +122,7 @@ fn a_key_that_was_taken_from_its_account_is_shown_so() {
         login("2026-12-20T01:00:00Z", "WEB1.example.com", "root", &key),
     );
     let run = lab.run(&["ssh", "-a", "root@web1.keys", "-l", "log"]);
-    let row = "key ed25519 no 2026-12-20, log line 1 root@WEB1.example.com, not in its file";
+    let row = "key ed25519 no 2026-12-20, log line 1 root@web1, not in its file";
     assert!(has(&run.stdout, row), "{}", run.stdout);
 }
 
@@ -282,21 +283,19 @@ fn a_key_without_a_login_is_told_the_days_that_all_logs_share() {
     let lab = Lab::new();
     let key = lab.key("stranger", &["-t", "ed25519"]);
     lab.key("ssh/key", &["-t", "ed25519"]);
-    let log = |host: &str, days: [&str; 2]| {
-        days.map(|day| login(&format!("{day}T01:00:00Z"), host, "root", &key))
-            .concat()
+    let log = |host: &str, days: &[u8]| {
+        let line = |day: &u8| login(&format!("2026-12-{day:02}T01:00:00Z"), host, "root", &key);
+        days.iter().map(line).collect::<String>()
     };
-    lab.write("one", log("web1", ["2026-12-01", "2026-12-05"]));
-    lab.write("two", log("web2", ["2026-12-03", "2026-12-08"]));
-    lab.write("three", log("web3", ["2026-12-07", "2026-12-08"]));
+    lab.write("one", log("web1", &[1, 2, 3, 5]));
+    lab.write("two", log("web2", &[3, 4, 5, 8]));
+    lab.write("three", log("web3", &[7, 8]));
     let run = lab.run(&["ssh", "-l", "one", "-l", "two"]);
-    assert!(has(
-        &run.stdout,
-        "key ed25519 no no proof 2026-12-03 to 2026-12-05 nothing seen"
-    ));
+    let row = "key ed25519 no no proof on 2 of 3 days, 2026-12-03 to 2026-12-05 nothing seen";
+    assert!(has(&run.stdout, row), "{}", run.stdout);
     let run = lab.run(&["ssh", "-l", "one", "-l", "three"]);
     assert!(
-        has(&run.stdout, "key ed25519 no no proof nothing seen"),
+        has(&run.stdout, "key ed25519 no unclear nothing seen"),
         "{}",
         run.stdout
     );
