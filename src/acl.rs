@@ -4,7 +4,7 @@
 /// Whether a list, as `acl_to_text` writes it, lets anybody but `owner` read or
 /// take over the file. `None` means that it is not understood.
 #[cfg_attr(
-    not(target_os = "macos"),
+    not(any(target_os = "macos", test)),
     expect(dead_code, reason = "only macOS has these lists")
 )]
 fn opens(list: &str, owner: u32) -> Option<bool> {
