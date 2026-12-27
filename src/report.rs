@@ -161,11 +161,7 @@ fn hosts(named: &Named) -> String {
 }
 
 fn account(access: &Access) -> String {
-    let host = name(&access.host);
-    match &access.user {
-        Some(user) => format!("{}@{host}", name(user)),
-        None => host,
-    }
+    format!("{}@{}", name(&access.user), name(&access.host))
 }
 
 /// The logs of several servers can have no day in common.
@@ -230,7 +226,10 @@ fn logs(logs: &[Coverage]) -> Table {
             table.detail(format!("silent: {first} to {last}"));
         }
         if log.year_guessed {
-            table.detail("note: the log has no years, the date of the file gave them".to_owned());
+            table.detail(
+                "note: the log has no years, so they are guessed from the date of the file"
+                    .to_owned(),
+            );
         }
     }
     table

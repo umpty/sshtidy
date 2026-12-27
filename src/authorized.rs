@@ -36,16 +36,14 @@ pub struct Authority {
 }
 
 impl Authority {
-    /// Whether a certificate opens the account of `user`. An account whose name
-    /// is not known gets the benefit of the doubt.
-    pub fn accepts(&self, certificate: &Certificate, user: Option<&str>) -> bool {
+    /// Whether a certificate opens the account of `user`.
+    pub fn accepts(&self, certificate: &Certificate, user: &str) -> bool {
         let is_named = |name: &str| certificate.principals.iter().any(|known| known == name);
-        match (&self.principals, user) {
+        match &self.principals {
             // Servers before OpenSSH 10.3 take a certificate without names.
             _ if certificate.principals.is_empty() => true,
-            (Some(names), _) => names.iter().any(|name| is_named(name)),
-            (None, Some(user)) => is_named(user),
-            (None, None) => true,
+            Some(names) => names.iter().any(|name| is_named(name)),
+            None => is_named(user),
         }
     }
 }
@@ -206,13 +204,12 @@ mod tests {
             authority: entry.key.fingerprint,
         };
         let authority = entry.authority.unwrap();
-        assert!(authority.accepts(&certificate(&["dev"]), Some("root")));
-        assert!(!authority.accepts(&certificate(&["root"]), Some("root")));
-        assert!(authority.accepts(&certificate(&[]), Some("root")));
+        assert!(authority.accepts(&certificate(&["dev"]), "root"));
+        assert!(!authority.accepts(&certificate(&["root"]), "root"));
+        assert!(authority.accepts(&certificate(&[]), "root"));
         let any = Authority::default();
-        assert!(any.accepts(&certificate(&["root"]), Some("root")));
-        assert!(!any.accepts(&certificate(&["dev"]), Some("root")));
-        assert!(any.accepts(&certificate(&["dev"]), None));
+        assert!(any.accepts(&certificate(&["root"]), "root"));
+        assert!(!any.accepts(&certificate(&["dev"]), "root"));
     }
 
     #[test]

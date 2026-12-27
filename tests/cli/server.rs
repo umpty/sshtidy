@@ -40,7 +40,7 @@ fn joins_keys_accounts_and_logs() {
         ]
         .concat(),
     );
-    lab.write("web2.keys", lab.public("ssh/used"));
+    lab.write("root@web2.keys", lab.public("ssh/used"));
     lab.write(
         "auth.log",
         [
@@ -56,7 +56,7 @@ fn joins_keys_accounts_and_logs() {
         "-a",
         "deploy@web1.keys",
         "-a",
-        "web2.keys",
+        "root@web2.keys",
         "-l",
         "auth.log",
     ];
@@ -64,7 +64,7 @@ fn joins_keys_accounts_and_logs() {
     assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""));
     for row in [
         "used ed25519 no 2026-12-20, auth.log line 2 deploy@web1",
-        "no log web2",
+        "no log root@web2",
         "2026-12-21, auth.log line 3 root@web1",
         "idle ed25519 no no proof 2026-09-01 to 2026-12-28 deploy@web1, limited by command no-pty",
         "note: 1 login to deploy@web1 without the name of a key, the last on 2026-12-28",
@@ -91,16 +91,16 @@ fn joins_keys_accounts_and_logs() {
 fn a_log_that_starts_yesterday_does_not_make_a_key_unused() {
     let lab = Lab::new();
     lab.key("ssh/key", &["-t", "ed25519"]);
-    lab.write("web1.keys", lab.public("ssh/key"));
+    lab.write("root@web1.keys", lab.public("ssh/key"));
     lab.write(
         "log",
         "Dec 27 01:00:00 web1 sshd[1]: Server listening on :: port 22.\n",
     );
     date(&lab, "log");
-    let run = lab.run(&["ssh", "-a", "web1.keys", "-l", "log"]);
+    let run = lab.run(&["ssh", "-a", "root@web1.keys", "-l", "log"]);
     assert!(has(
         &run.stdout,
-        "key ed25519 no no proof 2026-12-27 to 2026-12-27 web1"
+        "key ed25519 no no proof 2026-12-27 to 2026-12-27 root@web1"
     ));
     assert!(run.stdout.contains("the log has no years"));
     assert!(
@@ -320,4 +320,16 @@ fn a_packed_log_is_not_later_than_its_file() {
         &run.stdout,
         "key ed25519 no 2026-12-20, log.gz line 1 root@web1"
     ));
+}
+
+#[test]
+fn reads_what_a_command_writes() {
+    let lab = Lab::new();
+    lab.key("ssh/key", &["-t", "ed25519"]);
+    let script = "\"$0\" ssh --authorized root@web1=<(cat ssh/key.pub)";
+    let mut command = std::process::Command::new("bash");
+    command.args(["-c", script, env!("CARGO_BIN_EXE_sshtidy")]);
+    let output = command.current_dir(lab.path("")).output().unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(has(&stdout, "key ed25519 no no log root@web1"), "{stdout}");
 }

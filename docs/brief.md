@@ -69,7 +69,7 @@ One command installs and updates it on Linux and macOS, with the umpty installer
 | Input | Defended against |
 |---|---|
 | Arguments | Parsed into types first. A file without a clear owner is refused, because a wrong name would join the wrong log |
-| The directory | Links to directories are not followed. Pipes, devices and sockets are never opened. At most 10,000 files, 16 levels deep, and 1 MiB of each |
+| The directory | Links to directories are not followed. Pipes, devices and sockets in it are never opened. At most 10,000 files, 16 levels deep, and 1 MiB of each |
 | Private keys | Lengths are checked before use. The private part is stepped over and is in no message. A `.pub` file is believed only when the key itself hides which one it is, and the output says so |
 | The config | Read, never run and never handed to ssh. Includes and keys outside of the directory are named and not opened. `~/.ssh` means the directory that was given, so a copy is read as a copy |
 | `authorized_keys` | At most 16 MiB. The values of options are not shown, because a command can hold a secret |

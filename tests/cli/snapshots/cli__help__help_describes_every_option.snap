@@ -11,9 +11,10 @@ Arguments:
   [DIRECTORY]  The directory with the keys, such as ~/.ssh
 
 Options:
-  -a, --authorized <[NAME=]FILE>
-          The authorized_keys file of an account. Can be given more than once
-  -l, --log <[NAME=]FILE>
+  -a, --authorized <[ACCOUNT=]FILE>
+          The authorized_keys file of the account USER@HOST. Can be given more
+          than once
+  -l, --log <[HOST=]FILE>
           The log of a server, also packed by gzip, or - for standard input, as
           from journalctl -o short-iso. Can be given more than once
       --check
@@ -32,8 +33,9 @@ Options:
 
 Nothing is changed and no server is contacted. A file outside of DIRECTORY is
 read only when it is named here. A name before a file says whose it is. For
---authorized it is USER@HOST or HOST, by default the name of the file without
-.keys, .pub or .txt. For --log it is HOST, by default the one in each line.
+--authorized it is USER@HOST, by default the name of the file without .keys,
+.pub
+or .txt. For --log it is HOST, by default the one in each line.
 Write ./a=b for a file with = in its name.
 
 LAST USED names the line of the log with the last login. "no proof" names the
@@ -52,6 +54,7 @@ users can reach.
   missing    keys that the config names and that are not there
   failures   what could not be read or compared
   notes      what was left out
+https://github.com/umpty/sshtidy/blob/main/docs/json.md describes each field.
 
 Exit codes:
   0  done. With --check also: nothing is weak

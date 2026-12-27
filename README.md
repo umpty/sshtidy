@@ -68,7 +68,7 @@ sshtidy ~/.ssh --check
 sshtidy ~/.ssh --json
 ```
 
-`sshtidy --help` describes every option, the names before a file, the JSON and the exit codes. `sshtidy --completions <shell>` prints a completion script and `sshtidy --man` the manual page.
+`sshtidy --help` describes every option, the names before a file and the exit codes, and [docs/json.md](docs/json.md) the JSON. `sshtidy --completions <shell>` prints a completion script and `sshtidy --man` the manual page.
 
 ### What the answers mean
 
