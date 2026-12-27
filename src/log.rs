@@ -141,8 +141,6 @@ struct Stretch {
     turns: i16,
     month: i8,
     day: i8,
-    /// The latest day of all, with its turn. The last line can be a day earlier.
-    latest: (i16, i8, i8),
     until: Option<Date>,
 }
 
@@ -315,7 +313,6 @@ impl Scan {
                 turns: 0,
                 month,
                 day,
-                latest: (0, month, day),
                 until: None,
             }),
         }
@@ -331,7 +328,6 @@ impl Scan {
             self.log.jump = Some(number);
         }
         (open.month, open.day) = (month, day);
-        open.latest = open.latest.max((open.turns, month, day));
         Moment::Partial {
             stretch,
             turns: open.turns,
@@ -417,12 +413,11 @@ impl Scan {
                 written: time,
             } => {
                 let stretch = &self.stretches[stretch];
-                let (last_turns, last_month, last_day) = stretch.latest;
-                let last = year(last_month, last_day, stretch.until.unwrap_or(written));
+                let last = year(stretch.month, stretch.day, stretch.until.unwrap_or(written));
                 let Written::WithoutYear { month, day, time } = time else {
                     unreachable!("only a time without a year is partial")
                 };
-                let day = day_of(last.saturating_sub(last_turns - turns), month, day);
+                let day = day_of(last.saturating_sub(stretch.turns - turns), month, day);
                 Stamp {
                     local: day.to_datetime(time),
                     offset: None,
@@ -841,11 +836,12 @@ mod tests {
         };
         let log = log(&[
             format!("Dec 27 18:46:41 web1 {}", accepted(&format!("ssh2: RSA {KEY}"))),
+            "Dec 27 18:46:41 web2 sshd[1]: pam_unix(sshd:session): session opened for user root by x".into(),
             opened(1, "opened for user root(uid=0) by (uid=0)"),
+            opened(1, "opened for user again(uid=0) by (uid=0)"),
             opened(1, "closed for user root"),
             opened(2, "opened for user root by (uid=0)"),
             opened(3, "opened for user ops(uid=7) by ops(uid=0)"),
-            "Dec 27 18:46:41 web2 sshd[1]: pam_unix(sshd:session): session opened for user root by x".into(),
             "Dec 27 18:46:41 web1 su[4]: pam_unix(su:session): session opened for user root by x".into(),
         ]);
         let count = |server: usize, user: &str| {
@@ -855,8 +851,18 @@ mod tests {
                 .map(|other| other.count)
         };
         assert_eq!((count(0, "root"), count(0, "ops")), (Some(1), Some(1)));
-        assert_eq!(count(1, "root"), Some(1));
+        assert_eq!((count(0, "again"), count(1, "root")), (Some(1), Some(1)));
         assert_eq!(log.servers[0].logins[0].count, 1);
+    }
+
+    #[test]
+    fn logins_without_a_session_do_not_fill_the_memory() {
+        let mut scan = Scan::default();
+        for process in 0..MOST_WAITING + 9 {
+            let line = accepted("ssh2").replace("[1]", &format!("[{process}]"));
+            scan.line(format!("Dec 27 18:46:41 web1 {line}").as_bytes(), 1);
+        }
+        assert_eq!(scan.accepted.len(), MOST_WAITING);
     }
 
     #[test]

@@ -490,6 +490,7 @@ mod tests {
         let end = |text: &str| end_of(text.as_bytes()).unwrap().surely.to_string();
         assert_eq!(end("20260102"), "2026-01-02T12:00:00Z");
         assert_eq!(end("202601020304Z"), "2026-01-02T03:04:00Z");
+        assert_eq!(end_of(b"99991231").unwrap().surely, Timestamp::MAX);
         let both = parse(b"expiry-time=\"20270101\",expiry-time=\"20260101\"");
         assert_eq!(both.end.unwrap().day.to_string(), "2026-01-01");
     }

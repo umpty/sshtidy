@@ -357,6 +357,40 @@ fn a_server_that_was_renamed_leaves_no_certain_answer() {
 }
 
 #[test]
+fn a_short_name_does_not_make_two_servers_one() {
+    let lab = Lab::new();
+    lab.key("ssh/key", &["-t", "ed25519"]);
+    let line = |host: &str| password("2026-12-20T01:00:00Z", host, "ops");
+    lab.write("log", [line("web1.a"), line("web1.b")].concat());
+    let run = lab.run(&["ssh", "-l", "web1=log"]);
+    assert_eq!(run.code, Some(1));
+    assert!(
+        has(&run, "web1.a 2026-12-20") && has(&run, "web1.b 2026-12-20"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn a_line_that_names_no_server_is_a_doubt_about_all() {
+    let lab = Lab::new();
+    let key = lab.key("ssh/key", &["-t", "ed25519"]);
+    lab.write("root@web1.keys", lab.public("ssh/key"));
+    let odd = login("20 December", "web1", "root", &key);
+    lab.write(
+        "log",
+        [password("2026-12-20T01:00:00Z", "web1", "ops"), odd].concat(),
+    );
+    let run = lab.run(&["ssh", "-a", "root@web1.keys", "-l", "log"]);
+    assert_eq!(run.code, Some(1));
+    assert!(
+        has(&run, "unclear 2026-12-20 to 2026-12-20 root@web1"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
 fn a_doubt_is_about_one_server() {
     let lab = Lab::new();
     lab.key("ssh/key", &["-t", "ed25519"]);
@@ -493,6 +527,12 @@ fn what_only_the_server_can_judge_is_not_called_refused() {
             "{options}"
         );
     }
+    lab.write(
+        "root@web1.keys",
+        format!("permitopen=\"db:made-up\",tunnel=\"x\" {public}"),
+    );
+    let report = lab.json(&["-a", "root@web1.keys"]);
+    assert_eq!(accounts(&report, "key")[0]["unclear"], Value::Null);
     let long = format!("from=\"{}\" {public}", "192.0.2.7,".repeat(900));
     lab.write("root@web1.keys", long);
     let run = lab.run(&["ssh", "-a", "root@web1.keys"]);
