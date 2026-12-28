@@ -268,9 +268,15 @@ pub fn audit(
     for log in &logs {
         if log.logins + log.other_logins == 0 {
             let host = text::name(&log.host);
-            unseen.push(Remark::failure(format!(
-                "the log of {host} has no login of any kind, so it may not record them"
-            )));
+            let text =
+                format!("the log of {host} has no login of any kind, so it may not record them");
+            // A central log has many servers that nobody asked about.
+            let is_asked = accounts.iter().any(|account| account.host == log.host);
+            unseen.push(if is_asked {
+                Remark::failure(text)
+            } else {
+                Remark::note(text)
+            });
         }
     }
     for certificate in directory.keys.iter().flat_map(|key| &key.certificates) {

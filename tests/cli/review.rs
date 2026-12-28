@@ -495,6 +495,41 @@ fn a_log_without_any_login_proves_nothing() {
 }
 
 #[test]
+fn a_quiet_server_that_nobody_asked_about_is_only_a_note() {
+    let lab = Lab::new();
+    let key = lab.key("ssh/used", &["-t", "ed25519"]);
+    lab.key("ssh/spare", &["-t", "ed25519"]);
+    lab.write("root@web1.keys", lab.public("ssh/used"));
+    lab.write("root@nas1.keys", lab.public("ssh/used"));
+    let start = |host: &str| {
+        format!("2026-12-20T01:00:00Z {host} sshd[1]: Server listening on :: port 22.\n")
+    };
+    let used = login("2026-12-20T02:00:00Z", "web1", "root", &key);
+    lab.write("log", [start("nas1"), start("printer1"), used].concat());
+    let web = ["ssh", "-l", "log", "-a", "root@web1.keys"];
+    for arguments in [&web[..3], &web] {
+        let run = lab.run(arguments);
+        assert_eq!(run.code, Some(0), "{}", run.stderr);
+        for host in ["nas1", "printer1"] {
+            let note = format!("the log of {host} has no login of any kind");
+            assert!(run.stderr.contains(&note), "{}", run.stderr);
+        }
+        let row = "unclear 2026-12-20 to 2026-12-20 nothing seen";
+        assert!(has(&run, row), "{}", run.stdout);
+        assert_eq!(lab.run(&[arguments, &["--check"]].concat()).code, Some(0));
+    }
+    let both = [&web[..], &["-a", "root@nas1.keys"]].concat();
+    let run = lab.run(&both);
+    assert_eq!(run.code, Some(1));
+    assert!(
+        has(&run, "unclear 2026-12-20 to 2026-12-20 root@nas1"),
+        "{}",
+        run.stdout
+    );
+    assert_eq!(lab.run(&[&both[..], &["--check"]].concat()).code, Some(3));
+}
+
+#[test]
 fn what_only_the_server_can_judge_is_not_called_refused() {
     let lab = Lab::new();
     lab.key("ssh/key", &["-t", "ed25519"]);
