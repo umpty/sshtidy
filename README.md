@@ -4,8 +4,6 @@
 
 Shows which SSH keys still open an account, which show no sign of use and which are weak.
 
-Not released yet.
-
 ## Install and update
 
 ```sh
