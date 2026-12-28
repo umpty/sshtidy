@@ -83,7 +83,7 @@ Out of scope: somebody who may write to the log of a server can make up a login,
 
 - **Only the fingerprint joins.** Comments and file names are the same for different keys all the time.
 - **The exit code follows what is certain.** A key without a passphrase, or RSA under 3072 bits, is shown and does not fail a check.
-- **What was asked for and could not be read or compared fails the run.** That includes a login in a form that is not understood or by a program with another name than that of sshd, a line of `authorized_keys` with something like a key in it, an option that is not known, a name of a server that fits several, a log without any login, and years that had to be guessed in a log whose days jump.
+- **What was asked for and could not be read or compared fails the run.** That includes a login in a form that is not understood or by a program with another name than that of sshd, a line of `authorized_keys` with something like a key in it, an option that is not known, a name of a server that fits several, a log without any login of a server with a given account, and years that had to be guessed in a log whose days jump.
 - **Every day without a line is told.** A quiet server has many, and a day of which the log was lost looks the same.
 - **A line is called refused only when sshd surely refuses it.** What depends on the server, such as a service by name, is unclear. The rules are those of the source of OpenSSH, and the test with real servers holds them against sshd.
 - **A session that PAM opens without a login before it counts as a login without a key.** The two belong together by the number of the process.
