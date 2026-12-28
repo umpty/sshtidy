@@ -40,6 +40,7 @@
 | `limits` | The options of the line and of the certificate that limit what the key can do, without their values |
 | `allows` | What `restrict` took and another option gave back, and `no-touch-required` for a key in hardware |
 | `refused` | Why sshd refuses the key although the file has it, such as `expired on 2020-01-01`. `null` when it does not |
+| `unclear` | Why only the server can tell whether it takes the line, such as a service by name in `permitopen`. `null` otherwise |
 | `by_certificate` | Whether a certificate of the key opens the account |
 | `is_authority` | Whether the key opens nothing itself, and signs the certificates that do |
 | `last_used` | The last login with the key |

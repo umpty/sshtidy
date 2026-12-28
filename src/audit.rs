@@ -38,16 +38,19 @@ pub struct Logged {
     pub file: PathBuf,
     pub server: Server,
     pub is_year_guessed: bool,
-    /// Whether the file has something that could be a login and is not
-    /// understood.
+    /// Whether the file has something that could be a login of this server and
+    /// is not understood.
     pub is_unclear: bool,
+    /// Whether the name of the server was given.
+    pub is_named: bool,
 }
 
 /// The logs, and those that could not be read.
 #[derive(Debug, Default)]
 pub struct Logs {
     pub read: Vec<Logged>,
-    /// The server of each, when it was given.
+    /// The server of each, when it was given. Also a server that could have more
+    /// lines, under another name.
     pub unread: Vec<Option<String>>,
 }
 
@@ -101,6 +104,8 @@ pub struct Access {
     pub until: Option<String>,
     /// Why sshd refuses the key, although the file has it.
     pub refused: Option<String>,
+    /// What only the server can tell, so that it may refuse the key.
+    pub unclear: Option<String>,
     /// Whether it is a certificate that opens the account.
     pub by_certificate: bool,
     /// Whether the key signs the certificates that open the account.
@@ -263,7 +268,7 @@ pub fn audit(
     for log in &logs {
         if log.logins + log.other_logins == 0 {
             let host = text::name(&log.host);
-            unseen.push(Remark::note(format!(
+            unseen.push(Remark::failure(format!(
                 "the log of {host} has no login of any kind, so it may not record them"
             )));
         }
@@ -551,7 +556,15 @@ impl Evidence<'_> {
     fn is_certain(&self, host: &str) -> bool {
         let is_unread = |unread: &Option<String>| unread.as_ref().is_none_or(|name| name == host);
         let mut logs = self.logs.iter().filter(|log| log.server.name == host);
-        !self.unread.iter().any(is_unread) && !logs.any(|log| log.is_unclear)
+        !self.unread.iter().any(is_unread)
+            && !logs.any(|log| log.is_unclear)
+            && self.records_logins(host)
+    }
+
+    /// Whether a log shows that logins to a server are written down at all.
+    fn records_logins(&self, host: &str) -> bool {
+        let mut logs = self.logs.iter().filter(|log| log.server.name == host);
+        logs.any(|log| !log.server.logins.is_empty() || !log.server.others.is_empty())
     }
 
     fn silence(&self, host: &str) -> Option<Silence> {
@@ -570,10 +583,11 @@ impl Evidence<'_> {
         let shared = all
             .filter(|days| !days.is_empty())
             .reduce(|one, other| &one & &other)?;
+        let mut told = hosts.iter().filter(|host| !self.days(host).is_empty());
         Some(Silence {
             days: Days::of(&shared)?,
             logged_days: shared.len(),
-            certain: self.unread.is_empty() && !self.logs.iter().any(|log| log.is_unclear),
+            certain: self.unread.is_empty() && told.all(|host| self.is_certain(host)),
         })
     }
 
@@ -654,6 +668,7 @@ impl Access {
             allows: Vec::new(),
             until: None,
             refused: None,
+            unclear: None,
             by_certificate: false,
             is_authority: false,
             last_used: None,
@@ -666,6 +681,7 @@ impl Access {
     fn is_same_as(&self, other: &Self) -> bool {
         (&self.limits, &self.allows, &self.until, &self.refused)
             == (&other.limits, &other.allows, &other.until, &other.refused)
+            && self.unclear == other.unclear
             && self.by_certificate == other.by_certificate
             && self.is_authority == other.is_authority
     }

@@ -95,7 +95,7 @@ fn a_log_that_starts_yesterday_does_not_make_a_key_unused() {
     lab.write("root@web1.keys", lab.public("ssh/key"));
     lab.write(
         "log",
-        "Dec 27 01:00:00 web1 sshd[1]: Server listening on :: port 22.\n",
+        "Dec 27 01:00:00 web1 sshd[1]: Accepted password for ops from ::1 port 1 ssh2\n",
     );
     date(&lab, "log");
     let run = lab.run(&["ssh", "-a", "root@web1.keys", "-l", "log"]);
@@ -104,10 +104,6 @@ fn a_log_that_starts_yesterday_does_not_make_a_key_unused() {
         "key ed25519 no no proof 2026-12-27 to 2026-12-27 root@web1"
     ));
     assert!(run.stdout.contains("the log has no years"));
-    assert!(
-        run.stderr
-            .contains("the log of web1 has no login of any kind")
-    );
     assert!(!run.stdout.contains("unused") && !run.stdout.contains("dead"));
 }
 

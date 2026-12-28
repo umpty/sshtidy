@@ -113,6 +113,7 @@ impl Listed<'_> {
             allows.push("no-touch-required");
         }
         let refused = self.refused(certificate);
+        let unclear = options.unclear.clone().filter(|_| refused.is_none());
         let line = options.end.map(|end| end.day.to_string());
         let own = certificate.and_then(|certificate| certificate.until);
         let until = line.into_iter().chain(own.map(day)).min();
@@ -124,6 +125,7 @@ impl Listed<'_> {
             allows,
             until: until.filter(|_| refused.is_none()),
             refused,
+            unclear,
             by_certificate: matches!(way, Way::Certificate(_)),
             is_authority: way == Way::Signs,
             ..Access::new(self.account.user.clone(), self.account.host.clone())

@@ -3,6 +3,9 @@
 use crate::options::{self, Options};
 use crate::public::{Certificate, Parsed, PublicKey, parse_line};
 
+/// Older versions of sshd pass over a longer line.
+const LONGEST_LINE: usize = 8000;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub line: u64,
@@ -60,6 +63,11 @@ fn entry(line: &[u8], number: u64) -> Option<Entry> {
         let (options, rest) = options::split(line)?;
         (parse_line(rest)?, options::parse(options))
     };
+    let mut options = options;
+    if line.len() > LONGEST_LINE {
+        let reason = "the line is longer than some versions take";
+        options.unclear = Some(reason.to_owned());
+    }
     let (
         Parsed {
             key,

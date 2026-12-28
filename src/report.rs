@@ -238,6 +238,10 @@ fn opens(access: &Access) -> String {
         text.push_str(", refused: ");
         text.push_str(reason);
     }
+    if let Some(reason) = &access.unclear {
+        text.push_str(", unclear: ");
+        text.push_str(reason);
+    }
     if let Some(until) = &access.until {
         text.push_str(", until ");
         text.push_str(until);

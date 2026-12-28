@@ -75,15 +75,15 @@ sshtidy ~/.ssh --json
 
 - **A date** is the last login with that key, and the line of the log that shows it. A login with a certificate also counts for the key that signed it.
 - **no proof** means that no login with the key is in the log. It names the days from the first line to the last, and how many of them have a line at all. It does not mean that the key is unused: logs are thrown away, and a key can have opened something else.
-- **unclear** is the same for a log in which something could not be read or understood. A message says what, and the exit code is 1.
+- **unclear** is the same for a log in which something could not be read or understood, or that shows no login of any kind. A message says what, and the exit code is 1.
 - **no log** means that no log of that server was given.
 - **not in its file** means that the key opened the account once and is not in the `authorized_keys` file that you gave.
 - **limited by** and **allows** name the options of the line and of the certificate. A key that is on several lines has a row for each that differs, because sshd tries the next line when one refuses.
-- **refused** means that the file has the key and sshd does not take it: the line or the certificate has expired, or has an option that OpenSSH does not know.
+- **refused** means that the file has the key and sshd does not take it: the line or the certificate has expired, or has an option that OpenSSH does not know. When only the server can tell, as with a service by name in `permitopen`, it says **unclear** there too.
 
-A server that asks for a second factor often logs only that, and not the key. sshtidy then says how many logins to the account name no key, when they are later than the last one with the key. A server can also take keys from another place than `authorized_keys`, and anybody who may write to its log can make up a login.
+A server that asks for a second factor often logs only that, and not the key. A server with `LogLevel ERROR` logs no login at all, only the session that PAM opens for it. sshtidy then says how many logins to the account name no key, when they are later than the last one with the key. A server can also take keys from another place than `authorized_keys`, and anybody who may write to its log can make up a login.
 
-A log is joined with an account by the name of the server. When the log has only `web1`, and the accounts are on `web1.prod.example` and `web1.dev.example`, sshtidy joins nothing and asks for `--log web1.prod.example=FILE`. Two servers that both call themselves `web1` in their logs look like one: give such logs a name too.
+A log is joined with an account by the name of the server. When the log has only `web1`, and the accounts are on `web1.prod.example` and `web1.dev.example`, sshtidy joins nothing and asks for `--log web1.prod.example=FILE`. Two servers that both call themselves `web1` in their logs look like one: sshtidy says when several files count as one server, and a name for each file keeps them apart. In a log of several servers a line belongs to the server that it names, also behind `--log web1=FILE`.
 
 ### What it does with your keys
 

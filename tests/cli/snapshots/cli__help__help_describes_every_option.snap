@@ -43,7 +43,9 @@ certificate is also one of the key that signed it. "no proof" names the days of
 the log, and how many of them have a line, in which no login with the key was
 found. That does not make the key unused: a server that asks for a second factor
 often logs only that. "unclear" is the same with something in the log that could
-not be read. "no log" means that no log of the server was given.
+not be read, or with a log that shows no login at all. "no log" means that no
+log
+of the server was given.
 
 A key is weak when it is DSA, RSA under 2048 bits, or a private key that other
 users can reach.

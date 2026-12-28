@@ -1,21 +1,25 @@
 //! Finds the logins of sshd in a log, and which days the log covers.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{self, BufRead, BufReader, Read};
 
 use flate2::bufread::MultiGzDecoder;
 use jiff::civil::Date;
 
 use crate::public::Fingerprint;
-use crate::time::{Stamp, Written, day_of, parse, year};
+use crate::time::{Stamp, Written, day_of, parse, place, year};
 
 const LONGEST_LINE: usize = 64 << 10;
 /// More servers or users than this in one log is not a log of logins.
 const MOST: usize = 100_000;
+/// Sessions follow their login at once, so only the last ones can wait.
+const MOST_WAITING: usize = 4096;
 const BUFFER: usize = 256 << 10;
 /// A month and day that are this much earlier than the line before are in the
 /// next year. A smaller step back is a clock that was set.
 const HALF_A_YEAR: i16 = 180;
+/// From January 1 to December 31, which is one day back.
+const LONGEST_STEP: i16 = 364;
 
 /// A login that names its key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,7 +58,14 @@ pub struct Server {
     pub has_sshd: bool,
     pub logins: Vec<Last>,
     pub others: HashMap<String, Other>,
+    /// Logins that name no key by SHA-256.
+    pub nameless: Option<Count>,
+    /// Logins in a line that is not understood.
+    pub strange: Option<Count>,
 }
+
+/// How many lines there are, and the first.
+pub type Count = (u64, u64);
 
 /// What was read from one file.
 #[derive(Debug, Default)]
@@ -64,10 +75,8 @@ pub struct Log {
     /// The first line without a year that does not follow the one before it, so
     /// that a guess of the year is weak.
     pub jump: Option<u64>,
-    /// Logins that name no key by SHA-256: how many, and the first line.
-    pub nameless: Option<(u64, u64)>,
-    /// Logins in a line that is not understood: how many, and the first line.
-    pub strange: Option<(u64, u64)>,
+    /// Logins in a line that does not even tell its server.
+    pub strange: Option<Count>,
 }
 
 #[derive(Clone, Copy)]
@@ -128,6 +137,7 @@ impl Moment {
 
 /// Lines without a year in a row, which end at a known date.
 struct Stretch {
+    /// How often a new year began.
     turns: i16,
     month: i8,
     day: i8,
@@ -146,6 +156,8 @@ struct Raw {
     has_sshd: bool,
     logins: HashMap<Identity, (u64, Moment, u64, Login)>,
     others: HashMap<String, (u64, Moment)>,
+    nameless: Option<Count>,
+    strange: Option<Count>,
 }
 
 #[derive(Default)]
@@ -156,6 +168,8 @@ struct Scan {
     stretches: Vec<Stretch>,
     log: Log,
     entries: usize,
+    /// The processes that wrote about a login, of which the session can follow.
+    accepted: VecDeque<(usize, u32)>,
 }
 
 /// Unpacks what gzip packed, and refuses the forms that are not read.
@@ -219,7 +233,7 @@ fn next_line(source: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<bool> 
     }
 }
 
-fn count(counter: &mut Option<(u64, u64)>, line: u64) {
+fn count(counter: &mut Option<Count>, line: u64) {
     counter.get_or_insert((0, line)).0 += 1;
 }
 
@@ -255,11 +269,11 @@ impl Scan {
             raw.day = Some(day);
             raw.days.entry(day).or_insert(moment);
         }
-        if let Some(message) = of_sshd(message) {
+        if let Some((process, message)) = of_sshd(message) {
             raw.has_sshd = true;
-            self.message(message, moment, number);
+            self.message(process, message, moment, number);
         } else if is_login_of_another(message) {
-            count(&mut self.log.strange, number);
+            count(&mut raw.strange, number);
         }
     }
 
@@ -304,11 +318,13 @@ impl Scan {
         }
         let stretch = self.stretches.len() - 1;
         let open = &mut self.stretches[stretch];
-        let place = |month: i8, day: i8| i16::from(month) * 31 + i16::from(day);
-        let back = place(open.month, open.day) - place(month, day);
-        if back > HALF_A_YEAR {
+        let step = place(month, day) - place(open.month, open.day);
+        // Clocks of several servers go over New Year one by one.
+        if step < -HALF_A_YEAR {
             open.turns = open.turns.saturating_add(1);
-        } else if !(-HALF_A_YEAR..=1).contains(&back) && self.log.jump.is_none() {
+        } else if step == LONGEST_STEP {
+            open.turns = open.turns.saturating_sub(1);
+        } else if !(-1..=HALF_A_YEAR).contains(&step) && self.log.jump.is_none() {
             self.log.jump = Some(number);
         }
         (open.month, open.day) = (month, day);
@@ -319,37 +335,44 @@ impl Scan {
         }
     }
 
-    fn message(&mut self, message: &[u8], moment: Moment, number: u64) {
+    fn message(&mut self, process: u32, message: &[u8], moment: Moment, number: u64) {
         // Some systems write the same message once and add how often it came.
         let repeated = message.strip_prefix(b"message repeated ").and_then(|rest| {
             let start = rest.windows(3).position(|part| part == b"[ A")?;
             rest[start + 2..].strip_suffix(b"]")
         });
         let message = repeated.unwrap_or(message);
+        if let Some(user) = session(message) {
+            // A server that writes only errors shows no login but its session.
+            let place = (self.current, process);
+            match self.accepted.iter().rposition(|known| *known == place) {
+                Some(index) => _ = self.accepted.remove(index),
+                None => self.other(user, moment),
+            }
+            return;
+        }
         let accepted = message.strip_prefix(b"Accepted ");
         let partial = message.strip_prefix(b"Partial ");
         let Some((method, rest)) = accepted.or(partial).and_then(word) else {
             return;
         };
-        let raw = &mut self.servers[self.current];
+        if accepted.is_some() {
+            if self.accepted.len() == MOST_WAITING {
+                self.accepted.pop_front();
+            }
+            self.accepted.push_back((self.current, process));
+        }
         if method != b"publickey" {
             let user = rest
                 .strip_prefix(b"for ")
                 .and_then(word)
                 .map(|(user, _)| user);
             if let (Some(user), Some(_)) = (user, accepted) {
-                let user = String::from_utf8_lossy(user).into_owned();
-                let entry = raw.others.entry(user).or_insert_with(|| {
-                    self.entries += 1;
-                    (0, moment)
-                });
-                entry.0 += 1;
-                if !moment.is_before(entry.1) {
-                    entry.1 = moment;
-                }
+                self.other(user, moment);
             }
             return;
         }
+        let raw = &mut self.servers[self.current];
         match login(rest) {
             Meaning::Login(login) => {
                 let identity = (login.user.clone(), login.key, login.authority);
@@ -362,8 +385,22 @@ impl Scan {
                     *entry = (entry.0, moment, number, login);
                 }
             }
-            Meaning::Nameless => count(&mut self.log.nameless, number),
-            Meaning::Strange => count(&mut self.log.strange, number),
+            Meaning::Nameless => count(&mut raw.nameless, number),
+            Meaning::Strange => count(&mut raw.strange, number),
+        }
+    }
+
+    /// Counts a login that names no key.
+    fn other(&mut self, user: &[u8], moment: Moment) {
+        let user = String::from_utf8_lossy(user).into_owned();
+        let others = &mut self.servers[self.current].others;
+        let entry = others.entry(user).or_insert_with(|| {
+            self.entries += 1;
+            (0, moment)
+        });
+        entry.0 += 1;
+        if !moment.is_before(entry.1) {
+            entry.1 = moment;
         }
     }
 
@@ -395,6 +432,8 @@ impl Scan {
                 .map(|day| resolve(*day).local.date())
                 .collect(),
             has_sshd: raw.has_sshd,
+            nameless: raw.nameless,
+            strange: raw.strange,
             logins: raw
                 .logins
                 .into_values()
@@ -434,33 +473,48 @@ fn word(text: &[u8]) -> Option<(&[u8], &[u8])> {
 }
 
 /// The message of a line that sshd wrote. The name of the program stands at a
-/// fixed place, so that text from a stranger further on cannot pass for it.
-fn of_sshd(line: &[u8]) -> Option<&[u8]> {
+/// fixed place, so that text from a stranger further on cannot pass for it. The
+/// number of the process comes along, or 0.
+fn of_sshd(line: &[u8]) -> Option<(u32, &[u8])> {
     let (mut program, mut message) = word(line)?;
     // BusyBox writes the facility and the level before the program.
     if !program.ends_with(b":") && program.contains(&b'.') {
         (program, message) = word(message)?;
     }
     let program = program.strip_suffix(b":")?;
-    let name = match program.strip_suffix(b"]") {
+    let (name, process) = match program.strip_suffix(b"]") {
         Some(numbered) => {
             let start = numbered.iter().position(|byte| *byte == b'[')?;
-            &numbered[..start]
+            let process = std::str::from_utf8(&numbered[start + 1..]).ok();
+            let process = process.and_then(|process| process.parse().ok());
+            (&numbered[..start], process.unwrap_or(0))
         }
-        None => program,
+        None => (program, 0),
     };
     let name = name.rsplit(|byte| *byte == b'/').next()?;
     if !matches!(name, b"sshd" | b"sshd-session" | b"sshd-auth") {
         return None;
     }
     // Solaris writes a number of its own before the message.
-    match message.strip_prefix(b"[ID ") {
+    let message = match message.strip_prefix(b"[ID ") {
         Some(numbered) => {
             let end = numbered.iter().position(|byte| *byte == b']')?;
-            Some(numbered[end + 1..].trim_ascii_start())
+            numbered[end + 1..].trim_ascii_start()
         }
-        None => Some(message),
-    }
+        None => message,
+    };
+    Some((process, message))
+}
+
+/// The user of a line of PAM about a session that begins:
+/// `pam_unix(sshd:session): session opened for user root(uid=0) by ...`.
+fn session(message: &[u8]) -> Option<&[u8]> {
+    const OPENED: &[u8] = b"): session opened for user ";
+    let rest = message.strip_prefix(b"pam_unix(")?;
+    let end = rest.iter().position(|byte| *byte == b')')?;
+    let user = rest[end..].strip_prefix(OPENED)?;
+    let end = user.iter().position(|byte| matches!(byte, b' ' | b'('));
+    Some(&user[..end.unwrap_or(user.len())]).filter(|user| !user.is_empty())
 }
 
 /// Whether a login stands where the message of a program that is not known here
@@ -547,6 +601,10 @@ mod tests {
 
     fn log(lines: &[String]) -> Log {
         read(lines.join("\n").as_bytes(), date(2026, 12, 28)).unwrap()
+    }
+
+    fn doubt(log: &Log) -> Option<Count> {
+        log.strange.or(log.servers.first()?.strange)
     }
 
     fn times(log: &Log) -> Vec<String> {
@@ -644,7 +702,7 @@ mod tests {
             ),
         ]);
         assert_eq!(times(&log), [""; 0]);
-        assert_eq!((log.strange, log.nameless), (None, None));
+        assert_eq!((doubt(&log), log.servers[0].nameless), (None, None));
     }
 
     #[test]
@@ -660,7 +718,7 @@ mod tests {
             let line = line.replace("sshd[1]:", program);
             let log = log(&[format!("Dec 27 18:46:41 web1 {line}")]);
             assert_eq!(times(&log), [""; 0]);
-            assert_eq!(log.strange, Some((1, 1)), "{program}");
+            assert_eq!(doubt(&log), Some((1, 1)), "{program}");
         }
     }
 
@@ -670,7 +728,7 @@ mod tests {
             "ssh2: ED25519-CERT {KEY} ID me (serial 0) CA RSA MD5:00"
         ));
         let log = log(&[format!("Dec 27 18:46:41 web1 {line}")]);
-        assert_eq!((times(&log).len(), log.strange), (0, Some((1, 1))));
+        assert_eq!((times(&log).len(), doubt(&log)), (0, Some((1, 1))));
     }
 
     #[test]
@@ -694,8 +752,9 @@ mod tests {
             "Dec 27 18:46:41 web1 sshd[1]: Accepted publickey at last".into(),
             "Dec 27 18:46:41 web1 sshd[1]: Accepted password for root from ::1 port 9 ssh2".into(),
         ]);
-        assert_eq!(log.nameless, Some((2, 1)));
-        assert_eq!(log.strange, Some((2, 3)));
+        assert_eq!(log.servers[0].nameless, Some((2, 1)));
+        assert_eq!(log.strange, Some((1, 3)));
+        assert_eq!(log.servers[0].strange, Some((1, 4)));
         assert_eq!(log.servers[0].others["root"].count, 1);
     }
 
@@ -728,6 +787,82 @@ mod tests {
             times(&log(&lines)),
             ["2023-11-30T01:00:00", "2023-12-02T01:00:00Z"]
         );
+    }
+
+    #[test]
+    fn servers_can_be_a_day_apart_without_years() {
+        let line = |day: &str| {
+            format!(
+                "{day} 01:00:00 web1 {}",
+                accepted(&format!("ssh2: RSA {KEY}"))
+            )
+        };
+        for (month, days) in [
+            (1, ["Apr 30", "May  1", "Apr 30"]),
+            (2, ["Feb 28", "Mar  1", "Feb 28"]),
+            (3, ["Dec 31", "Jan  1", "Dec 31"]),
+        ] {
+            let log = log(&days.map(line));
+            assert_eq!(log.jump, None, "{month}");
+        }
+        let at = |day: &str, key| {
+            format!(
+                "{day} 01:00:00 web1 {}",
+                accepted(&format!("ssh2: RSA {key}"))
+            )
+        };
+        for last in ["Dec 31", "Jan  1"] {
+            let lines = [
+                at("Dec 30", KEY),
+                line("Dec 31").replace(KEY, OTHER),
+                "Jan  1 00:00:00 web1 a: b".to_owned(),
+                "Dec 31 23:59:59 web2 a: b".to_owned(),
+                format!("{last} 00:00:01 web1 a: b"),
+            ];
+            let log = read(lines.join("\n").as_bytes(), date(2026, 1, 1)).unwrap();
+            assert_eq!(
+                times(&log),
+                ["2025-12-30T01:00:00", "2025-12-31T01:00:00"],
+                "{last}"
+            );
+            assert_eq!(log.jump, None);
+        }
+    }
+
+    #[test]
+    fn a_session_without_a_login_is_a_login_without_a_key() {
+        let opened = |process: u32, rest: &str| {
+            format!("Dec 27 18:46:41 web1 sshd[{process}]: pam_unix(sshd:session): session {rest}")
+        };
+        let log = log(&[
+            format!("Dec 27 18:46:41 web1 {}", accepted(&format!("ssh2: RSA {KEY}"))),
+            "Dec 27 18:46:41 web2 sshd[1]: pam_unix(sshd:session): session opened for user root by x".into(),
+            opened(1, "opened for user root(uid=0) by (uid=0)"),
+            opened(1, "opened for user again(uid=0) by (uid=0)"),
+            opened(1, "closed for user root"),
+            opened(2, "opened for user root by (uid=0)"),
+            opened(3, "opened for user ops(uid=7) by ops(uid=0)"),
+            "Dec 27 18:46:41 web1 su[4]: pam_unix(su:session): session opened for user root by x".into(),
+        ]);
+        let count = |server: usize, user: &str| {
+            log.servers[server]
+                .others
+                .get(user)
+                .map(|other| other.count)
+        };
+        assert_eq!((count(0, "root"), count(0, "ops")), (Some(1), Some(1)));
+        assert_eq!((count(0, "again"), count(1, "root")), (Some(1), Some(1)));
+        assert_eq!(log.servers[0].logins[0].count, 1);
+    }
+
+    #[test]
+    fn logins_without_a_session_do_not_fill_the_memory() {
+        let mut scan = Scan::default();
+        for process in 0..MOST_WAITING + 9 {
+            let line = accepted("ssh2").replace("[1]", &format!("[{process}]"));
+            scan.line(format!("Dec 27 18:46:41 web1 {line}").as_bytes(), 1);
+        }
+        assert_eq!(scan.accepted.len(), MOST_WAITING);
     }
 
     #[test]

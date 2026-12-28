@@ -13,6 +13,7 @@ use jiff::civil::Date;
 use crate::audit::{Account, Logged, Logs, Report, audit};
 use crate::authorized;
 use crate::directory::{self, Remark};
+use crate::hosts;
 use crate::input;
 use crate::log;
 use crate::report::{self, Columns};
@@ -39,7 +40,8 @@ certificate is also one of the key that signed it. \"no proof\" names the days o
 the log, and how many of them have a line, in which no login with the key was
 found. That does not make the key unused: a server that asks for a second factor
 often logs only that. \"unclear\" is the same with something in the log that could
-not be read. \"no log\" means that no log of the server was given.
+not be read, or with a log that shows no login at all. \"no log\" means that no log
+of the server was given.
 
 A key is weak when it is DSA, RSA under 2048 bits, or a private key that other
 users can reach.
@@ -254,7 +256,7 @@ fn run(cli: &Cli) -> ExitCode {
         .collect();
     let mut logs = Logs::default();
     for source in &cli.log {
-        logged(source, &mut logs, &mut remarks);
+        logged(source, &accounts, &mut logs, &mut remarks);
     }
     let report = audit(directory, &accounts, logs, Timestamp::now(), remarks);
     let columns = if cli.authorized.is_empty() && cli.log.is_empty() {
@@ -309,11 +311,9 @@ fn account(source: &Source, remarks: &mut Vec<Remark>) -> Option<Account> {
         ))
     };
     let is_unknown = |entry: &&authorized::Entry| {
-        entry
-            .options
-            .refused
-            .as_ref()
-            .is_some_and(|refusal| refusal.is_unknown)
+        let options = &entry.options;
+        let refusal = options.refused.as_ref();
+        refusal.map_or(options.unclear.is_some(), |refusal| refusal.is_unknown)
     };
     let unknown = authorized.entries.iter().filter(is_unknown);
     let unknown: Vec<u64> = unknown.map(|entry| entry.line).collect();
@@ -338,7 +338,7 @@ fn account(source: &Source, remarks: &mut Vec<Remark>) -> Option<Account> {
     })
 }
 
-fn logged(source: &Source, logs: &mut Logs, remarks: &mut Vec<Remark>) {
+fn logged(source: &Source, accounts: &[Account], logs: &mut Logs, remarks: &mut Vec<Remark>) {
     let file = source.shown();
     let log = if source.is_standard_input() {
         read_log(io::stdin().lock(), today())
@@ -356,42 +356,67 @@ fn logged(source: &Source, logs: &mut Logs, remarks: &mut Vec<Remark>) {
             return;
         }
     };
-    let doubts = doubts(&log, &file);
-    let is_unclear = doubts.iter().any(|doubt| doubt.is_failure);
+    let (is_unclear, doubts) = doubts(&log, &file);
     remarks.extend(doubts);
     if let Some(name) = &source.name {
-        remarks.extend(give_name(&mut log.servers, name, &file));
+        let (remark, is_certain) = give_name(&mut log.servers, name, accounts, &file);
+        remarks.extend(remark);
+        if !is_certain {
+            logs.unread.push(Some(name.clone()));
+        }
     }
     logs.read
         .extend(log.servers.into_iter().map(|server| Logged {
             file: file.clone(),
-            server,
             is_year_guessed: log.is_year_guessed,
-            is_unclear,
+            is_unclear: is_unclear || server.strange.or(server.nameless).is_some(),
+            is_named: source.name.is_some(),
+            server,
         }));
 }
 
-/// Gives the name of the user to the server in a log. With several servers it
-/// could only be wrong for all but one.
-fn give_name(servers: &mut [log::Server], name: &str, file: &Path) -> Option<Remark> {
-    let mut with_sshd: Vec<_> = servers
-        .iter_mut()
-        .filter(|server| server.has_sshd)
+/// Gives the name of the user to the server in a log, and tells whether all
+/// lines of that server are found. Lines of another server keep their name.
+fn give_name(
+    servers: &mut [log::Server],
+    name: &str,
+    accounts: &[Account],
+    file: &Path,
+) -> (Option<Remark>, bool) {
+    let is_equal = |server: &log::Server| server.name.eq_ignore_ascii_case(name);
+    let own: Vec<bool> = if servers.iter().any(is_equal) {
+        servers.iter().map(is_equal).collect()
+    } else {
+        let own = servers.iter().map(|server| hosts::fits(&server.name, name));
+        let own: Vec<bool> = own.collect();
+        let is_one = own.iter().filter(|is_own| **is_own).count() == 1;
+        own.into_iter().map(|is_own| is_own && is_one).collect()
+    };
+    let has_own = own.contains(&true);
+    let others: Vec<usize> = (0..servers.len())
+        .filter(|index| servers[*index].has_sshd && !own[*index])
         .collect();
-    if let [server] = &mut with_sshd[..] {
+    let is_of_another = |index: &&usize| {
+        let mut others = accounts
+            .iter()
+            .filter(|account| !account.host.eq_ignore_ascii_case(name));
+        others.any(|account| hosts::fits(&servers[**index].name, &account.host))
+    };
+    let strangers = others.iter().filter(|index| !is_of_another(index)).count();
+    if let ([only], 1, false) = (&others[..], strangers, has_own) {
+        name.clone_into(&mut servers[*only].name);
+        return (None, true);
+    }
+    let mut names: Vec<_> = others
+        .iter()
+        .map(|index| text::name(&servers[*index].name))
+        .collect();
+    for (server, _) in servers.iter_mut().zip(own).filter(|(_, is_own)| *is_own) {
         name.clone_into(&mut server.name);
-        return None;
     }
-    if with_sshd.is_empty() {
-        return None;
+    if others.is_empty() {
+        return (None, true);
     }
-    let is_there = with_sshd
-        .iter()
-        .any(|server| server.name.eq_ignore_ascii_case(name));
-    let mut names: Vec<_> = with_sshd
-        .iter()
-        .map(|server| text::name(&server.name))
-        .collect();
     names.sort();
     let more = names.len().saturating_sub(MOST_NAMES);
     names.truncate(MOST_NAMES);
@@ -399,29 +424,54 @@ fn give_name(servers: &mut [log::Server], name: &str, file: &Path) -> Option<Rem
     if more > 0 {
         names = format!("{names} and {more} more");
     }
-    let file = text::path(file);
-    let text = format!("{file} is a log of several servers, which keep their own names: {names}");
-    Some(if is_there {
-        Remark::note(text)
-    } else {
-        Remark::failure(format!("{text}. None is {}", text::name(name)))
-    })
+    let (file, name) = (text::path(file), text::name(name));
+    if !has_own {
+        let text = format!("{file} is a log of {names} and has no line of {name}");
+        return (Some(Remark::failure(text)), false);
+    }
+    if strangers == 0 {
+        let text = format!("{file} is also a log of {names}, which keeps its own name");
+        return (Some(Remark::note(text)), true);
+    }
+    let text = format!(
+        "{file} is also a log of {names}, which can be {name} under another name. Leave out \
+         {name}= when it is another server"
+    );
+    (Some(Remark::failure(text)), false)
 }
 
-fn doubts(log: &log::Log, file: &Path) -> Vec<Remark> {
+/// What was not understood in a log, and whether it can be about any server in
+/// it.
+fn doubts(log: &log::Log, file: &Path) -> (bool, Vec<Remark>) {
     let file = text::path(file);
     let mut remarks = Vec::new();
-    if let Some((number, first)) = log.strange {
+    let mut strange = |(number, first): log::Count, server: &str| {
         remarks.push(Remark::failure(format!(
-            "cannot read {} with a key in {file}, the first in line {first}",
+            "cannot read {}{server} with a key in {file}, the first in line {first}",
             text::count(number, "login")
         )));
+    };
+    if let Some(count) = log.strange {
+        strange(count, "");
     }
-    if let Some((number, first)) = log.nameless {
-        remarks.push(Remark::failure(format!(
-            "cannot compare {} in {file}, the first in line {first}: the key has no SHA256 name",
-            text::count(number, "login")
-        )));
+    let place = |server: &log::Server| match log.servers.len() {
+        1 => String::new(),
+        _ => format!(" to {}", text::name(&server.name)),
+    };
+    for server in &log.servers {
+        if let Some(count) = server.strange {
+            strange(count, &place(server));
+        }
+    }
+    for server in &log.servers {
+        if let Some((number, first)) = server.nameless {
+            remarks.push(Remark::failure(format!(
+                "cannot compare {}{} in {file}, the first in line {first}: the key has no SHA256 \
+                 name",
+                text::count(number, "login"),
+                place(server)
+            )));
+        }
     }
     if let Some(line) = log.jump {
         remarks.push(Remark::failure(format!(
@@ -434,7 +484,7 @@ fn doubts(log: &log::Log, file: &Path) -> Vec<Remark> {
             "{file} has no line of sshd, so it proves nothing"
         )));
     }
-    remarks
+    (log.strange.is_some() || log.jump.is_some(), remarks)
 }
 
 fn today() -> Date {

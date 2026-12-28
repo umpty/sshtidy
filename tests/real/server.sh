@@ -12,7 +12,7 @@ if command -v apk > /dev/null; then
 elif command -v apt-get > /dev/null; then
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq
-  apt-get install -y -qq openssh-server openssh-client rsyslog > /dev/null 2>&1
+  apt-get install -y -qq openssh-server openssh-client rsyslog netbase > /dev/null 2>&1
   printf '%s\n' 'module(load="imuxsock")' '*.* /var/log/new.log;RSYSLOG_FileFormat' \
     '*.* /var/log/old.log;RSYSLOG_TraditionalFileFormat' > /etc/rsyslog.conf
   rsyslogd
@@ -61,6 +61,10 @@ HostKey $lab/host
 PermitRootLogin yes
 PasswordAuthentication no
 END
+if [ -z "$("$(command -v sshd || echo /usr/sbin/sshd)" -t -f $lab/sshd_config -o UsePAM=yes 2>&1)" ]; then
+  echo 'UsePAM yes' >> $lab/sshd_config
+  touch $lab/pam
+fi
 "$(command -v sshd || echo /usr/sbin/sshd)" -f $lab/sshd_config
 sleep 1
 for key in used-*; do
@@ -72,7 +76,8 @@ for key in used-*; do
 done
 
 make_key second-factor -t ed25519
-cat second-factor.pub >> /root/.ssh/authorized_keys
+make_key quiet -t ed25519
+cat second-factor.pub quiet.pub >> /root/.ssh/authorized_keys
 cp /root/.ssh/authorized_keys "$lab/root@$name.keys"
 echo root:made-up | chpasswd
 sed 's/^Port .*/Port 2223/; s/^PasswordAuthentication .*/PasswordAuthentication yes/' \
@@ -85,6 +90,12 @@ sleep 1
 DISPLAY=none SSH_ASKPASS=$lab/answer setsid ssh -F none -o IdentitiesOnly=yes \
   -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o NumberOfPasswordPrompts=1 \
   -i second-factor -p 2223 root@127.0.0.1 true < /dev/null > /dev/null 2>&1 || echo failed > $lab/second
+{ sed 's/^Port .*/Port 2225/' $lab/sshd_config; echo 'LogLevel ERROR'; } > $lab/quiet_config
+"$(command -v sshd || echo /usr/sbin/sshd)" -f $lab/quiet_config
+sleep 1
+ssh -F none -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=no \
+  -o UserKnownHostsFile=/dev/null -i quiet -p 2225 root@127.0.0.1 true > /dev/null 2>&1 \
+  || echo failed > $lab/silent
 sleep 2
 for log in $logs; do
   cp "$log" "$lab/$(basename "$log").log"
@@ -118,6 +129,33 @@ key odd-commas; list "restrict,,Pty, $public"
 key back; list "restrict,pty,port-forwarding $public"
 key environment; list "environment=\"A\" $public"
 key permit; list "permitopen=\"host\" $public"
+key service; list "permitopen=\"localhost:http\",permitopen=\"db:5432\" $public"
+key service-ssh; list "permitopen=\"localhost:ssh\" $public"
+key slash; list "permitopen=\"localhost/22\",permitopen=\"[::1]/22\" $public"
+key no-host; list "permitopen=\":22\" $public"
+key odd-number; list "permitopen=\"localhost: +022\" $public"
+key no-brackets; list "permitopen=\"::1:22\" $public"
+key high-port; list "permitopen=\"localhost:65536\" $public"
+key any-port; list "permitopen=\"localhost:*\" $public"
+key made-up-service; list "permitopen=\"localhost:made-up\" $public"
+key listen; list "permitlisten=\"8080\",permitlisten=\"localhost:http\" $public"
+key listen-slash; list "permitlisten=\"localhost/8080\" $public"
+key listen-zero; list "permitlisten=\"0\" $public"
+key tunnel-any; list "tunnel=\"ANY\" $public"
+key tunnel-number; list "tunnel=\" +7\" $public"
+key tunnel-pair; list "tunnel=\"0:1\" $public"
+key tunnel-high; list "tunnel=\"2147483646\" $public"
+key february; list "expiry-time=\"20900231\" $public"
+key last-second; list "expiry-time=\"20900101235960\" $public"
+key far; list "expiry-time=\"99991231\" $public"
+key short-time; list "expiry-time=\"2090010112\" $public"
+key empty-command; list "command=\"\",environment=\"A_1=\" $public"
+key open-quote; list "command=\"true $public"
+key two-from; list "from=\"127.0.0.1\",from=\"127.0.0.1\" $public"
+key two-ends; list "expiry-time=\"20900101\",expiry-time=\"20200101\" $public"
+key no-restrict; list "no-restrict $public"
+key flag-value; list "pty=\"yes\" $public"
+key flags; list "No-Agent-Forwarding,x11-forwarding,no-user-rc $public"
 key other-name rsa; list "rsa-sha2-512 ${public#ssh-rsa }"
 key wrong-name; list "ssh-rsa ${public#ssh-ed25519 }"
 key two-lines
